@@ -1,17 +1,24 @@
 {
-  "name": "EsoCAD - Web NCZ Görüntüleyici & CAD Platformu & TKGM Parsel Sorgulama",
+  "name": "EsoCAD - Online NCZ, DXF, KML Görüntüleyici & TKGM Parsel Sorgulama",
   "short_name": "EsoCAD",
-  "description": "NCZ dosyalarını tarayıcınızda açın, TKGM MEGSİS ile canlı parsel sorgulayın, AutoCAD DXF formatına dönüştürün.",
+  "description": "NCZ, AutoCAD DXF ve KML dosyalarını tarayıcınızda açın; TKGM canlı parsel sorgulayın, imar çekme ve A4 pafta çıktısı alın.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",
   "theme_color": "#ea580c",
+  "lang": "tr",
   "icons": [
     {
       "src": "icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"
+    },
+    {
+      "src": "apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
     }
   ]
 }

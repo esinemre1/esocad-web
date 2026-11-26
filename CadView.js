@@ -20,25 +20,39 @@ export class CadView {
       PERPENDICULAR: "PERPENDICULAR", // Hatta Dik Ayak - Dik Boy Ölçümü
       COORDINATE: "COORDINATE",
       POINT_CAPTURE: "POINT_CAPTURE",
-      LENGTH_LABEL: "LENGTH_LABEL"
+      LENGTH_LABEL: "LENGTH_LABEL",
+      TKGM_PICK: "TKGM_PICK"
     };
 
     // State
     this.entities = [];
     this.layers = [];
     this.layerColors = [];
+    this.layerWidths = [];
+    this.lineTypes = [];
     this.meta = [];
     this.hidden = new Set();
     this.hiddenTextLayers = new Set(); // Tabaka bazlı yazı/alan/numara gizleme kümesi
     this.hiddenPointNameLayers = new Set(); // Tabaka bazlı nokta adı/numarası gizleme kümesi
+    this.hiddenBalastroLayers = new Set(); // Tabaka bazlı balastro (nokta/tarama işareti) gizleme kümesi
     this.lockedLayers = new Set();
     this.isolateState = null;
     this.selected = null;
+    this.boxSelectedEntities = [];
+    this.layerChangeHistory = [];
+    this.undoStack = [];
+    this.drawCommitTarget = null;
+    this.onSavedPointsChanged = null;
+    this.onEntitiesChanged = null;
+    this.onTkgmMapClick = null;
 
     this.fillMode = this.FillMode.NONE;
-    this.showAreas = true; // Drawing Texts (Sokak, ada, plan notları)
-    this.showPointNames = true; // Nokta Adları / Numaraları (Açılır/Kapanır)
+    this.showAreas = false; // Çizim yazıları açılışta kapalı
+    this.showPointNames = false; // Nokta adları açılışta kapalı
+    this.showBalastro = true; // Balastro (nokta / tarama işaretleri) genel durumu
+    this.showGrid = false; // Metrik koordinat ızgarası (Y-X Grid)
     this.textScale = 1.0; // Çizim Metinleri ve Nokta Adları Boyut Çarpanı (0.6x - 2.5x)
+    this.lineWidthScale = 1.0; // Genel Çizgi Kalınlığı Çarpanı (0.5x - 3.0x)
     this.showPoints = false;
     this.showElevations = false; // Z Kot Değerlerini Göster
     this.showEdgeLengths = false;
@@ -102,6 +116,8 @@ export class CadView {
     this.draggedMeasureGrip = null; // { type: 'vertex'|'midpoint', index: number }
     this.hoverMeasureGrip = null; // Fare altındaki tutamaç
     this.setbackPreview = null; // İmar Çekme Mesafesi Canlı Önizleme Nesnesi
+    this.setbackHoveredEdge = -1; // İmar çekme modunda fare altındaki parsel kenarı
+    this.onSetbackEdgeClick = null; // Haritadan parsel kenarı seçme callback'i
 
     this.zoomWindow = false;
     this.zoomWindowStart = null;
@@ -110,6 +126,12 @@ export class CadView {
     this.boxSelect = false;
     this.boxSelectStart = null;
     this.boxSelectNow = null;
+
+    this.printWindow = false;
+    this.printWindowStart = null;
+    this.printWindowNow = null;
+    this.onPrintWindowSelected = null;
+    this._isPrintRender = false;
 
     this.lastWorldX = null;
     this.lastWorldY = null;
@@ -120,6 +142,19 @@ export class CadView {
     // Spatial Grid for instant snap & hit testing with 100k+ entities
     this.spatialGrid = new Map();
     this.gridCellSize = 50;
+
+    // 60 FPS Çoklu İkili Vektör İmar Planı Katmanları (.esobin / Float32Array)
+    this.imarPlans = new Map();
+    this.imarOverlay = {
+      loaded: false,
+      visible: false,
+      showTexts: true,
+      styleMode: 'color', // 'color' | 'satellite' | 'mono'
+      opacity: 1.0,
+      meta: null,
+      layers: [],
+      hiddenLayers: new Set()
+    };
 
     // Callbacks
     this.onSelectionChanged = null;
@@ -155,11 +190,13 @@ export class CadView {
     this.requestRender();
   }
 
-  setEntities(entities, layers = [], colors = [], layerVisibility = []) {
+  setEntities(entities, layers = [], colors = [], layerVisibility = [], options = {}) {
     this.entities = entities;
     this.layers = layers;
     this.layerColors = colors;
     this.layerVisibility = layerVisibility;
+    this.layerWidths = options.layerWidths || [];
+    this.lineTypes = options.lineTypes || [];
     this.hidden.clear();
 
     // Respect default closed/hidden layer states
@@ -173,6 +210,7 @@ export class CadView {
     this.selected = null;
     this.hiddenTextLayers = new Set();
     this.hiddenPointNameLayers = new Set();
+    this.hiddenBalastroLayers = new Set();
     this.lengthLabels = [];
     this.measurePts = [];
     this.computeBounds();
@@ -190,8 +228,12 @@ export class CadView {
 
     this.viewHistory = [];
     this.viewHistoryIndex = -1;
-    this.focusOnTurkey(false);
-    this.preloadTurkeyTiles();
+    if (this.entities.length > 0) {
+      this.fitToScreen(false);
+    } else {
+      this.focusOnTurkey(false);
+      this.preloadTurkeyTiles();
+    }
   }
 
   rebuildSpatialIndex() {
@@ -199,6 +241,7 @@ export class CadView {
     const span = Math.max(this.maxX - this.minX, this.maxY - this.minY);
     this.gridCellSize = Math.max(10, span / 60);
     this.spatialGrid.clear();
+    this.largeMetas = [];
 
     this.meta = this.entities.map((e, idx) => {
       const ps = e.points || [];
@@ -217,6 +260,11 @@ export class CadView {
       }
       if (ps.length === 0) {
         minX = maxX = minY = maxY = 0;
+      } else if ((e.kind === "Circle" || e.kind === "Arc") && e.radius > 0) {
+        minX -= e.radius;
+        maxX += e.radius;
+        minY -= e.radius;
+        maxY += e.radius;
       }
 
       const m = {
@@ -242,9 +290,8 @@ export class CadView {
     const gy1 = Math.floor(m.maxY / cs);
 
     if ((gx1 - gx0) * (gy1 - gy0) > 40) {
-      const key = `${Math.floor(m.cx / cs)},${Math.floor(m.cy / cs)}`;
-      if (!this.spatialGrid.has(key)) this.spatialGrid.set(key, []);
-      this.spatialGrid.get(key).push(m);
+      if (!this.largeMetas) this.largeMetas = [];
+      this.largeMetas.push(m);
       return;
     }
 
@@ -279,22 +326,63 @@ export class CadView {
         }
       }
     }
+    if (this.largeMetas && this.largeMetas.length > 0) {
+      const qMinX = x - radius, qMaxX = x + radius;
+      const qMinY = y - radius, qMaxY = y + radius;
+      for (let i = 0; i < this.largeMetas.length; i++) {
+        const m = this.largeMetas[i];
+        if (m.maxX >= qMinX && m.minX <= qMaxX && m.maxY >= qMinY && m.minY <= qMaxY) {
+          results.add(m);
+        }
+      }
+    }
     return Array.from(results);
   }
 
   computeBounds() {
     let loX = Infinity, hiX = -Infinity, loY = Infinity, hiY = -Infinity;
     let found = false;
+    // Aşırı bozuk koordinatları (|coord| > 1e8 veya NaN/Infinity) sınır hesabından hariç tut
+    const validCoord = (p) => p && Number.isFinite(p.x) && Number.isFinite(p.y) && Math.abs(p.x) <= 1e8 && Math.abs(p.y) <= 1e8;
+
+    // Eğer çizim harita koordinatlarında (>10.000) ise tek tük (0,0) orijin kaçaklarını dışla
+    let highCoordCount = 0;
+    let originCount = 0;
     for (const e of this.entities) {
       if (!e.points) continue;
       for (let i = 0; i < e.points.length; i++) {
         const p = e.points[i];
+        if (!validCoord(p)) continue;
+        if (Math.abs(p.x) > 10000 || Math.abs(p.y) > 10000) highCoordCount++;
+        else if (Math.abs(p.x) < 1 && Math.abs(p.y) < 1) originCount++;
+      }
+    }
+    const skipOriginOutliers = (highCoordCount > 20 && originCount > 0 && originCount < highCoordCount * 0.05);
+
+    for (const e of this.entities) {
+      if (!e.points) continue;
+      for (let i = 0; i < e.points.length; i++) {
+        const p = e.points[i];
+        if (!validCoord(p)) continue;
+        if (skipOriginOutliers && Math.abs(p.x) < 1 && Math.abs(p.y) < 1) continue;
         found = true;
         if (p.x < loX) loX = p.x;
         if (p.x > hiX) hiX = p.x;
         if (p.y < loY) loY = p.y;
         if (p.y > hiY) hiY = p.y;
       }
+    }
+    if (!found && this.savedPoints && this.savedPoints.length > 0) {
+      for (let i = 0; i < this.savedPoints.length; i++) {
+        const p = this.savedPoints[i];
+        found = true;
+        if (p.x < loX) loX = p.x;
+        if (p.x > hiX) hiX = p.x;
+        if (p.y < loY) loY = p.y;
+        if (p.y > hiY) hiY = p.y;
+      }
+      if (hiX - loX < 1) { loX -= 20; hiX += 20; }
+      if (hiY - loY < 1) { loY -= 20; hiY += 20; }
     }
     if (found) {
       this.minX = loX;
@@ -318,18 +406,24 @@ export class CadView {
   }
 
   sx(x, y) {
-    return ((35 + (x - this.minX) * this.bs() - this.width / 2) * this.zoom + this.width / 2 + this.ox);
+    const cx = (this.minX + this.maxX) / 2.0;
+    return (x - cx) * this.bs() * this.zoom + this.width / 2.0 + this.ox;
   }
 
   sy(x, y) {
-    return ((35 + (this.maxY - y) * this.bs() - this.height / 2) * this.zoom + this.height / 2 + this.oy);
+    const cy = (this.minY + this.maxY) / 2.0;
+    return (cy - y) * this.bs() * this.zoom + this.height / 2.0 + this.oy;
   }
 
   worldAt(px, py) {
-    const s = Math.max(0.000001, this.bs());
-    const x = this.minX + ((px - this.width / 2.0 - this.ox) / this.zoom + this.width / 2.0 - 35.0) / s;
-    const y = this.maxY - ((py - this.height / 2.0 - this.oy) / this.zoom + this.height / 2.0 - 35.0) / s;
-    return { x, y, z: 0 };
+    const s = Math.max(0.000001, this.bs() * this.zoom);
+    const cx = (this.minX + this.maxX) / 2.0;
+    const cy = (this.minY + this.maxY) / 2.0;
+    return {
+      x: cx + (px - this.width / 2.0 - this.ox) / s,
+      y: cy - (py - this.height / 2.0 - this.oy) / s,
+      z: 0
+    };
   }
 
   // --- VIEW HISTORY & CAMERA ANIMATION ---
@@ -439,9 +533,13 @@ export class CadView {
     this.zoomWindow = false;
     this.zoomWindowStart = null;
     this.zoomWindowNow = null;
-    if (animate && this.zoom !== 1.0) {
+    if (animate && (this.zoom !== 1.0 || Math.abs(this.ox) > 1 || Math.abs(this.oy) > 1)) {
       this.animateTo(1.0, 0, 0, 300);
     } else {
+      if (this.cameraAnimId) {
+        cancelAnimationFrame(this.cameraAnimId);
+        this.cameraAnimId = null;
+      }
       this.zoom = 1.0;
       this.ox = 0;
       this.oy = 0;
@@ -452,6 +550,10 @@ export class CadView {
   }
 
   zoomAt(fx, fy, factor, animate = false) {
+    if (!animate && this.cameraAnimId) {
+      cancelAnimationFrame(this.cameraAnimId);
+      this.cameraAnimId = null;
+    }
     const old = this.zoom;
     const next = Math.min(Math.max(0.01, this.zoom * factor), this.maxZoom);
     if (next === old) return;
@@ -491,6 +593,10 @@ export class CadView {
     if (animate) {
       this.animateTo(targetZoom, targetOx, targetOy, 320);
     } else {
+      if (this.cameraAnimId) {
+        cancelAnimationFrame(this.cameraAnimId);
+        this.cameraAnimId = null;
+      }
       this.zoom = targetZoom;
       this.ox = targetOx;
       this.oy = targetOy;
@@ -599,11 +705,175 @@ export class CadView {
     this.requestRender();
   }
 
+  startPrintWindow(onSelected) {
+    this.zoomWindow = false;
+    this.zoomWindowStart = null;
+    this.zoomWindowNow = null;
+    this.boxSelect = false;
+    this.boxSelectStart = null;
+    this.boxSelectNow = null;
+    this.printWindow = true;
+    this.printWindowStart = null;
+    this.printWindowNow = null;
+    this.onPrintWindowSelected = typeof onSelected === "function" ? onSelected : null;
+    this.canvas.style.cursor = "crosshair";
+    if (this.onMeasureInfo) this.onMeasureInfo("A4 ÇIKTI PENCERESİ • Haritada çıktı alınacak dikdörtgen alanı sol tıkla sürükleyin (Sağ tık / Esc: İptal)");
+    this.requestRender();
+  }
+
+  cancelPrintWindow() {
+    this.printWindow = false;
+    this.printWindowStart = null;
+    this.printWindowNow = null;
+    this.onPrintWindowSelected = null;
+    this.updateCursor();
+    this.requestRender();
+  }
+
+  // Seçilen dünya koordinat penceresini yüksek çözünürlüklü ayrı bir Canvas'a çiz (A4 Çıktı & PDF)
+  renderRegionToCanvas(bounds, targetW, targetH, options = {}) {
+    const offCanvas = document.createElement('canvas');
+    offCanvas.width = Math.max(100, Math.round(targetW));
+    offCanvas.height = Math.max(100, Math.round(targetH));
+    const offCtx = offCanvas.getContext('2d', { alpha: false });
+
+    const bMinX = Math.min(bounds.minX, bounds.maxX);
+    const bMaxX = Math.max(bounds.minX, bounds.maxX);
+    const bMinY = Math.min(bounds.minY, bounds.maxY);
+    const bMaxY = Math.max(bounds.minY, bounds.maxY);
+    const bcx = (bMinX + bMaxX) / 2.0;
+    const bcy = (bMinY + bMaxY) / 2.0;
+    const bw = Math.max(0.01, bMaxX - bMinX);
+    const bh = Math.max(0.01, bMaxY - bMinY);
+
+    const mapWidthMm = Math.max(20, Number(options.mapWidthMm) || 277);
+    const reqScale = Number(options.scaleDenom) || 0;
+
+    let s;
+    if (reqScale > 0) {
+      const worldWAtScale = (mapWidthMm / 1000.0) * reqScale;
+      s = offCanvas.width / Math.max(0.001, worldWAtScale);
+    } else {
+      s = Math.min(offCanvas.width / bw, offCanvas.height / bh) * 0.96;
+    }
+    const worldW = offCanvas.width / s;
+    const worldH = offCanvas.height / s;
+    const actualScaleDenom = worldW / (mapWidthMm / 1000.0);
+
+    const saved = {
+      ctx: this.ctx,
+      width: this.width,
+      height: this.height,
+      zoom: this.zoom,
+      ox: this.ox,
+      oy: this.oy,
+      minX: this.minX,
+      maxX: this.maxX,
+      minY: this.minY,
+      maxY: this.maxY,
+      isDragging: this.isDragging,
+      performanceMode: this.performanceMode,
+      showMinimap: this.showMinimap,
+      satelliteEnabled: this.satelliteEnabled,
+      theme: this.theme,
+      imarVisible: this.imarOverlay ? this.imarOverlay.visible : false,
+      imarStyle: this.imarOverlay ? this.imarOverlay.styleMode : 'color',
+      imarPlanVis: this.imarPlans ? Array.from(this.imarPlans.entries()).map(([k, p]) => [k, p.visible]) : [],
+      snapHit: this.snapHit
+    };
+
+    try {
+      this._isPrintRender = true;
+      this.ctx = offCtx;
+      this.width = offCanvas.width;
+      this.height = offCanvas.height;
+      this.isDragging = false;
+      this.performanceMode = false;
+      this.showMinimap = false;
+      this.snapHit = null;
+
+      if (typeof options.includeSatellite === 'boolean') {
+        this.satelliteEnabled = options.includeSatellite;
+      }
+      if (options.forceLightTheme && !this.satelliteEnabled) {
+        this.theme = 'light';
+      }
+      if (this.imarOverlay) {
+        if (typeof options.includeImar === 'boolean') {
+          this.imarOverlay.visible = options.includeImar && this.imarOverlay.loaded;
+          if (!options.includeImar && this.imarPlans) {
+            for (const p of this.imarPlans.values()) p.visible = false;
+          }
+        }
+        if (!this.satelliteEnabled && this.imarOverlay.styleMode === 'satellite') {
+          this.imarOverlay.styleMode = 'color';
+        }
+      }
+
+      if (!Number.isFinite(this.minX) || !Number.isFinite(this.maxX) || Math.abs(this.maxX - this.minX) < 0.001) {
+        this.minX = bMinX;
+        this.maxX = bMaxX;
+        this.minY = bMinY;
+        this.maxY = bMaxY;
+      }
+
+      const base = Math.max(0.000001, this.bs());
+      const projCx = (this.minX + this.maxX) / 2.0;
+      const projCy = (this.minY + this.maxY) / 2.0;
+      this.zoom = s / base;
+      this.ox = -(bcx - projCx) * s;
+      this.oy = (bcy - projCy) * s;
+
+      this.render();
+    } finally {
+      this._isPrintRender = false;
+      this.ctx = saved.ctx;
+      this.width = saved.width;
+      this.height = saved.height;
+      this.zoom = saved.zoom;
+      this.ox = saved.ox;
+      this.oy = saved.oy;
+      this.minX = saved.minX;
+      this.maxX = saved.maxX;
+      this.minY = saved.minY;
+      this.maxY = saved.maxY;
+      this.isDragging = saved.isDragging;
+      this.performanceMode = saved.performanceMode;
+      this.showMinimap = saved.showMinimap;
+      this.satelliteEnabled = saved.satelliteEnabled;
+      this.theme = saved.theme;
+      this.snapHit = saved.snapHit;
+      if (this.imarOverlay) {
+        this.imarOverlay.visible = saved.imarVisible;
+        this.imarOverlay.styleMode = saved.imarStyle;
+      }
+      if (this.imarPlans && Array.isArray(saved.imarPlanVis)) {
+        for (const [k, vis] of saved.imarPlanVis) {
+          const p = this.imarPlans.get(k);
+          if (p) p.visible = vis;
+        }
+      }
+    }
+
+    return {
+      canvas: offCanvas,
+      actualScaleDenom,
+      pxPerMeter: s,
+      frameBounds: {
+        minX: bcx - worldW / 2.0,
+        maxX: bcx + worldW / 2.0,
+        minY: bcy - worldH / 2.0,
+        maxY: bcy + worldH / 2.0
+      }
+    };
+  }
+
   selectInBox(minX, maxX, minY, maxY) {
     let chosen = null;
+    const matched = [];
     for (let i = this.entities.length - 1; i >= 0; i--) {
       const e = this.entities[i];
-      if (this.hidden.has(e.layer)) continue;
+      if (this.hidden.has(e.layer) || this.lockedLayers.has(e.layer)) continue;
       if (!e.points || e.points.length === 0) continue;
 
       let inside = false;
@@ -615,29 +885,21 @@ export class CadView {
         }
       }
       if (inside) {
-        chosen = e;
-        if (e.kind === "Polygon") break; // Poligonları öncelikli seç
+        matched.push(e);
+        if (!chosen || (chosen.kind !== "Polygon" && e.kind === "Polygon")) {
+          chosen = e;
+        }
       }
     }
 
     if (chosen) {
       this.selected = chosen;
-      if (this.onSelectionChanged) {
-        this.onSelectionChanged({
-          kind: chosen.kind,
-          layer: chosen.layer,
-          layerName: this.layers[chosen.layer] || `Tabaka ${chosen.layer}`,
-          area: chosen.kind === "Polygon" ? this.calcArea(chosen.points) : 0,
-          perimeter: chosen.kind === "Polygon" ? this.calcLength(chosen.points, true) : 0,
-          pointsCount: chosen.points.length,
-          tkgmId: chosen.tkgmId,
-          x: chosen.points[0].x,
-          y: chosen.points[0].y
-        });
-      }
+      this.boxSelectedEntities = matched;
+      this.emitSelectionInfo(chosen);
       if (this.onMeasureInfo) {
         const desc = chosen.kind === "Polygon" ? `Alan: ${this.calcArea(chosen.points).toFixed(2)} m²` : `${chosen.points.length} nokta`;
-        this.onMeasureInfo(`Kutu ile Seçildi • ${this.layers[chosen.layer] || 'Tabaka'} • ${desc}`);
+        const extra = matched.length > 1 ? ` (+${matched.length - 1} obje daha kutuda)` : "";
+        this.onMeasureInfo(`Kutu ile Seçildi • ${this.layerName(chosen.layer)} • ${desc}${extra}`);
       }
     } else {
       this.clearSelection();
@@ -653,16 +915,25 @@ export class CadView {
     const poly = this.entities.find(e => e.kind === "Polygon" && !this.hidden.has(e.layer));
     if (poly) {
       this.selected = poly;
+      const p0 = (poly.points && poly.points[0]) ? poly.points[0] : { x: 0, y: 0 };
+      const perimeter = this.calcLength(poly.points, true);
       if (this.onSelectionChanged) {
         this.onSelectionChanged({
+          entity: poly,
           kind: poly.kind,
           layer: poly.layer,
-          layerName: this.layers[poly.layer] || `Tabaka ${poly.layer}`,
+          layerName: this.layerName(poly.layer),
+          layerColor: this.color(poly.layer),
+          text: poly.text || '',
           area: this.calcArea(poly.points),
-          perimeter: this.calcLength(poly.points, true),
+          perimeter,
+          length: perimeter,
           pointsCount: poly.points.length,
           tkgmId: poly.tkgmId,
-          allCount: this.entities.length
+          x: p0.x,
+          y: p0.y,
+          allCount: this.entities.length,
+          queryMode: this.queryMode
         });
       }
       if (this.onMeasureInfo) {
@@ -716,19 +987,43 @@ export class CadView {
       }
     }
 
+    // O(n) uzamsal kova indeksi ile açık uç tespiti (büyük çizimlerde donmayı önler)
     const eps = 0.05;
+    const buckets = new Map();
+    for (let i = 0; i < endpoints.length; i++) {
+      const p = endpoints[i];
+      const bx = Math.floor(p.x / eps);
+      const by = Math.floor(p.y / eps);
+      const key = `${bx},${by}`;
+      let list = buckets.get(key);
+      if (!list) {
+        list = [];
+        buckets.set(key, list);
+      }
+      list.push(i);
+    }
+
     for (let i = 0; i < endpoints.length; i++) {
       const p1 = endpoints[i];
-      let matches = 0;
-      for (let j = 0; j < endpoints.length; j++) {
-        if (i === j) continue;
-        const p2 = endpoints[j];
-        if (Math.hypot(p1.x - p2.x, p1.y - p2.y) <= eps) {
-          matches++;
-          break;
+      const bx = Math.floor(p1.x / eps);
+      const by = Math.floor(p1.y / eps);
+      let matched = false;
+      for (let dx = -1; dx <= 1 && !matched; dx++) {
+        for (let dy = -1; dy <= 1 && !matched; dy++) {
+          const list = buckets.get(`${bx + dx},${by + dy}`);
+          if (!list) continue;
+          for (let k = 0; k < list.length; k++) {
+            const j = list[k];
+            if (i === j) continue;
+            const p2 = endpoints[j];
+            if (Math.hypot(p1.x - p2.x, p1.y - p2.y) <= eps) {
+              matched = true;
+              break;
+            }
+          }
         }
       }
-      if (matches === 0) {
+      if (!matched) {
         this.topologyErrors.push(p1);
         if (this.topologyErrors.length >= 50) break;
       }
@@ -850,6 +1145,33 @@ export class CadView {
     this.requestRender();
   }
 
+  // Tabaka Bazlı Balastro (Nokta / Tarama İşareti) Aç/Kapat
+  toggleLayerBalastro(idx) {
+    if (this.hiddenBalastroLayers.has(idx)) {
+      this.hiddenBalastroLayers.delete(idx);
+      this.requestRender();
+      return true;
+    } else {
+      this.hiddenBalastroLayers.add(idx);
+      this.requestRender();
+      return false;
+    }
+  }
+
+  isLayerBalastroVisible(idx) {
+    return this.showBalastro && !this.hiddenBalastroLayers.has(idx);
+  }
+
+  setAllLayerBalastroVisible(v) {
+    this.hiddenBalastroLayers.clear();
+    this.showBalastro = !!v;
+    if (!v) {
+      const distinct = new Set(this.entities.map(e => e.layer));
+      for (const l of distinct) this.hiddenBalastroLayers.add(l);
+    }
+    this.requestRender();
+  }
+
   isolateLayer(idx) {
     if (this.isolateState && this.isolateState.layer === idx) {
       // Önceki duruma geri dön (Restore)
@@ -894,6 +1216,929 @@ export class CadView {
     return newIdx;
   }
 
+  // Seçili obje bilgisini tüm dinleyicilere standart formatta bildir
+  emitSelectionInfo(e = null) {
+    const ent = e || this.selected;
+    if (!this.onSelectionChanged) return;
+    if (!ent) {
+      this.onSelectionChanged(null);
+      return;
+    }
+    const ep = this.getEntityEndpoints(ent);
+    const p0 = (ep && ep.start) ? ep.start : ((ent.points && ent.points[0]) ? ent.points[0] : { x: 0, y: 0 });
+    const area = (ent.kind === "Polygon") ? this.calcArea(ent.points) : 0;
+    const perimeter = (ent.kind === "Polygon") ? this.calcPerimeter(ent.points) : 0;
+    const len = (ent.kind === "Polygon")
+      ? perimeter
+      : ((ent.kind === "Circle")
+        ? 2 * Math.PI * (ent.radius || 0)
+        : (ep ? ep.length : this.calcLength(ent.points, false)));
+    this.onSelectionChanged({
+      entity: ent,
+      kind: ent.kind,
+      layer: ent.layer,
+      layerName: this.layerName(ent.layer),
+      layerColor: this.color(ent.layer),
+      pointsCount: ent.points ? ent.points.length : 1,
+      text: ent.text || '',
+      tkgmId: ent.tkgmId,
+      x: p0.x,
+      y: p0.y,
+      isOpenLine: !!(ep && ep.isOpenLine),
+      startPoint: ep ? ep.start : null,
+      endPoint: ep ? ep.end : null,
+      azimuthGon: ep ? ep.azimuthGon : null,
+      area,
+      perimeter,
+      length: len,
+      boxSelectedCount: (this.boxSelectedEntities && this.boxSelectedEntities.length > 1) ? this.boxSelectedEntities.length : 1,
+      queryMode: this.queryMode
+    });
+  }
+
+  // Proje içinde seçili objenin (veya çoklu seçilen objelerin) tabakasını değiştir
+  changeEntityLayer(targetLayerIdx, entitiesList = null) {
+    const idx = parseInt(targetLayerIdx, 10);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= this.layers.length) {
+      return { success: false, error: "Geçersiz hedef tabaka seçildi." };
+    }
+
+    const targets = Array.isArray(entitiesList) && entitiesList.length > 0
+      ? entitiesList.filter(Boolean)
+      : (this.selected ? [this.selected] : []);
+
+    if (targets.length === 0) {
+      return { success: false, error: "Tabakası değiştirilecek seçili obje bulunamadı." };
+    }
+
+    const changes = [];
+    for (let i = 0; i < targets.length; i++) {
+      const ent = targets[i];
+      if (!ent || ent.layer === idx) continue;
+      const oldLayer = ent.layer;
+      ent.layer = idx;
+      changes.push({ entity: ent, oldLayer, newLayer: idx });
+    }
+
+    if (changes.length === 0) {
+      return {
+        success: true,
+        changedCount: 0,
+        newLayer: idx,
+        newLayerName: this.layerName(idx),
+        newLayerColor: this.color(idx),
+        message: "Seçili obje zaten bu tabakada."
+      };
+    }
+
+    // Geri alma geçmişine ekle
+    this.layerChangeHistory.push(changes);
+    if (this.layerChangeHistory.length > 50) {
+      this.layerChangeHistory.shift();
+    }
+    this.pushUndoAction({ type: 'layerChanges', label: 'Tabaka Değiştir', changes });
+
+    // Hedef tabaka gizliyse görünür yap
+    this.hidden.delete(idx);
+
+    if (this.selected) {
+      this.emitSelectionInfo(this.selected);
+    }
+    this.requestRender();
+
+    const firstOld = changes[0].oldLayer;
+    return {
+      success: true,
+      changedCount: changes.length,
+      oldLayer: firstOld,
+      oldLayerName: this.layerName(firstOld),
+      newLayer: idx,
+      newLayerName: this.layerName(idx),
+      newLayerColor: this.color(idx)
+    };
+  }
+
+  // Son tabaka değişikliğini geri al
+  undoLastLayerChange() {
+    if (!this.layerChangeHistory || this.layerChangeHistory.length === 0) {
+      return { success: false, restoredCount: 0 };
+    }
+    const lastChanges = this.layerChangeHistory.pop();
+    let restored = 0;
+    for (const item of lastChanges) {
+      if (item && item.entity) {
+        item.entity.layer = item.oldLayer;
+        this.hidden.delete(item.oldLayer);
+        restored++;
+      }
+    }
+    if (this.selected) {
+      this.emitSelectionInfo(this.selected);
+    }
+    this.requestRender();
+    return { success: true, restoredCount: restored };
+  }
+
+  // =========================================================================
+  // GÜÇLENDİRİLMİŞ PROJE GERİ ALMA (UNDO), KAYDET/YÜKLE & MÜHENDİSLİK MOTORU
+  // =========================================================================
+  notifyEntitiesChanged() {
+    if (typeof this.onEntitiesChanged === "function") {
+      try { this.onEntitiesChanged(); } catch (e) {}
+    }
+  }
+
+  pushUndoAction(action) {
+    if (!action) return;
+    if (!this.undoStack) this.undoStack = [];
+    this.undoStack.push(action);
+    if (this.undoStack.length > 30) {
+      this.undoStack.shift();
+    }
+  }
+
+  undoLastEdit() {
+    if (!this.undoStack || this.undoStack.length === 0) {
+      return { success: false, message: "Geri alınacak proje işlemi bulunmuyor." };
+    }
+    const act = this.undoStack.pop();
+    if (act.type === 'layerChanges' && Array.isArray(act.changes)) {
+      for (const ch of act.changes) {
+        if (ch && ch.entity) {
+          ch.entity.layer = ch.oldLayer;
+          this.hidden.delete(ch.oldLayer);
+        }
+      }
+      if (this.selected) this.emitSelectionInfo(this.selected);
+      this.requestRender();
+      this.notifyEntitiesChanged();
+      return { success: true, label: act.label || 'Tabaka Değişikliği', count: act.changes.length };
+    }
+    if (act.type === 'addEntities' && Array.isArray(act.entities)) {
+      const toRemove = new Set(act.entities);
+      this.entities = this.entities.filter(e => !toRemove.has(e));
+      if (this.selected && toRemove.has(this.selected)) this.clearSelection();
+      this.rebuildSpatialIndex();
+      this.requestRender();
+      this.notifyEntitiesChanged();
+      return { success: true, label: act.label || 'Obje Ekleme', count: act.entities.length };
+    }
+    if (act.type === 'removeEntities' && Array.isArray(act.items)) {
+      const sorted = act.items.slice().sort((a, b) => a.index - b.index);
+      for (const item of sorted) {
+        if (!item || !item.entity) continue;
+        const idx = Math.max(0, Math.min(this.entities.length, item.index));
+        this.entities.splice(idx, 0, item.entity);
+      }
+      this.rebuildSpatialIndex();
+      if (sorted[0] && sorted[0].entity) {
+        this.selected = sorted[0].entity;
+        this.emitSelectionInfo(this.selected);
+      }
+      this.requestRender();
+      this.notifyEntitiesChanged();
+      return { success: true, label: act.label || 'Obje Silme', count: sorted.length };
+    }
+    if (act.type === 'replaceEntity' && act.oldEntity) {
+      const addedSet = new Set(act.newEntities || []);
+      const idx = this.entities.findIndex(e => addedSet.has(e));
+      this.entities = this.entities.filter(e => !addedSet.has(e));
+      if (idx >= 0) this.entities.splice(idx, 0, act.oldEntity);
+      else this.entities.push(act.oldEntity);
+      this.selected = act.oldEntity;
+      this.rebuildSpatialIndex();
+      this.emitSelectionInfo(this.selected);
+      this.requestRender();
+      this.notifyEntitiesChanged();
+      return { success: true, label: act.label || 'Geometri Dönüşümü', count: 1 };
+    }
+    if (act.type === 'snapshot') {
+      this.entities = act.entities;
+      this.layers = act.layers;
+      this.layerColors = act.layerColors;
+      this.layerWidths = act.layerWidths;
+      this.hidden = new Set(act.hidden || []);
+      this.lockedLayers = new Set(act.lockedLayers || []);
+      if (act.hiddenTextLayers) this.hiddenTextLayers = new Set(act.hiddenTextLayers);
+      if (act.hiddenPointNameLayers) this.hiddenPointNameLayers = new Set(act.hiddenPointNameLayers);
+      if (act.hiddenBalastroLayers) this.hiddenBalastroLayers = new Set(act.hiddenBalastroLayers);
+      this.isolateState = null;
+      this.clearSelection();
+      this.rebuildSpatialIndex();
+      this.requestRender();
+      this.notifyEntitiesChanged();
+      return { success: true, label: act.label || 'Tabaka İşlemi', count: 1 };
+    }
+    return { success: false, message: "Geri alma işlemi uygulanamadı." };
+  }
+
+  // Dışarıdan (DXF / KML) gelen veriyi mevcut çizimin üzerine katman olarak ekle
+  mergeImportedEntities(imported, layerPrefix = "") {
+    if (!imported || !Array.isArray(imported.entities) || imported.entities.length === 0) {
+      return { success: false, addedEntities: 0, addedLayers: 0 };
+    }
+    const layerRemap = new Map();
+    let addedLayers = 0;
+    const srcLayers = imported.layers || [];
+    const srcColors = imported.layerColors || [];
+    const srcWidths = imported.layerWidths || [];
+    const srcVis = imported.layerVisibility || [];
+
+    for (let i = 0; i < srcLayers.length; i++) {
+      const baseName = srcLayers[i] || `KATMAN_${i}`;
+      const fullName = layerPrefix ? `${layerPrefix}_${baseName}` : baseName;
+      let dstIdx = this.layers.indexOf(fullName);
+      if (dstIdx === -1) {
+        dstIdx = this.addNewLayer(fullName, srcColors[i] || "#0284c7");
+        if (srcWidths[i] > 0) this.layerWidths[dstIdx] = srcWidths[i];
+        if (srcVis[i] === false) this.hidden.add(dstIdx);
+        addedLayers++;
+      }
+      layerRemap.set(i, dstIdx);
+    }
+
+    const added = [];
+    for (let i = 0; i < imported.entities.length; i++) {
+      const e = imported.entities[i];
+      let dstLayer = layerRemap.get(e.layer);
+      if (dstLayer === undefined) {
+        const fallbackName = layerPrefix ? `${layerPrefix}_0` : "ITHAL_KATMAN";
+        dstLayer = this.layers.indexOf(fallbackName);
+        if (dstLayer === -1) {
+          dstLayer = this.addNewLayer(fallbackName, "#0284c7");
+          addedLayers++;
+        }
+      }
+      const cloned = {
+        ...e,
+        layer: dstLayer,
+        points: (e.points || []).map(p => ({ x: p.x, y: p.y, z: p.z || 0 }))
+      };
+      this.entities.push(cloned);
+      added.push(cloned);
+    }
+
+    if (added.length > 0) {
+      this.pushUndoAction({ type: 'addEntities', label: `${imported.format || 'Dosya'} Üzerine Ekle`, entities: added });
+      this.rebuildSpatialIndex();
+      this.requestRender();
+      this.notifyEntitiesChanged();
+    }
+    return { success: true, addedEntities: added.length, addedLayers };
+  }
+
+  // Tüm projeyi taşınabilir EsoCAD JSON formatında paketle
+  serializeProject(meta = {}) {
+    return {
+      format: "EsoCAD-Project",
+      version: 2,
+      savedAt: new Date().toISOString(),
+      meta,
+      projection: this.projection || "NONE",
+      theme: this.theme || "light",
+      lineWidthScale: this.lineWidthScale || 1.0,
+      textScale: this.textScale || 1.0,
+      showGrid: !!this.showGrid,
+      showAreas: !!this.showAreas,
+      showPointNames: !!this.showPointNames,
+      showBalastro: this.showBalastro !== false,
+      layers: (this.layers || []).slice(),
+      layerColors: (this.layerColors || []).slice(),
+      layerWidths: (this.layerWidths || []).slice(),
+      lineTypes: (this.lineTypes || []).slice(),
+      hidden: Array.from(this.hidden || []),
+      lockedLayers: Array.from(this.lockedLayers || []),
+      hiddenTextLayers: Array.from(this.hiddenTextLayers || []),
+      hiddenPointNameLayers: Array.from(this.hiddenPointNameLayers || []),
+      hiddenBalastroLayers: Array.from(this.hiddenBalastroLayers || []),
+      savedPoints: (this.savedPoints || []).map(p => ({
+        x: p.x, y: p.y, z: p.z || 0, name: p.name || "", note: p.note || ""
+      })),
+      entities: (this.entities || []).map(e => ({
+        kind: e.kind,
+        layer: e.layer,
+        points: (e.points || []).map(pt => ({ x: pt.x, y: pt.y, z: pt.z || 0 })),
+        text: e.text || "",
+        radius: e.radius || 0,
+        startAngle: e.startAngle || 0,
+        endAngle: e.endAngle || 0,
+        textHeight: e.textHeight || 0,
+        rotation: e.rotation || 0,
+        symbolCode: e.symbolCode !== undefined ? e.symbolCode : -1,
+        scale: e.scale || 1,
+        lineType: e.lineType || 0,
+        lineWidth: e.lineWidth || undefined,
+        tkgmId: e.tkgmId || undefined,
+        meta: e.meta || undefined
+      })),
+      camera: { zoom: this.zoom, ox: this.ox, oy: this.oy }
+    };
+  }
+
+  // Kayıtlı EsoCAD JSON projesini yükle
+  loadProjectData(data) {
+    if (!data || data.format !== "EsoCAD-Project" || !Array.isArray(data.entities)) {
+      return { success: false, error: "Geçerli bir EsoCAD proje dosyası (.esocad.json) değil." };
+    }
+    this.entities = data.entities;
+    this.layers = Array.isArray(data.layers) ? data.layers.slice() : [];
+    this.layerColors = Array.isArray(data.layerColors) ? data.layerColors.slice() : [];
+    this.layerWidths = Array.isArray(data.layerWidths) ? data.layerWidths.slice() : [];
+    this.lineTypes = Array.isArray(data.lineTypes) ? data.lineTypes.slice() : [];
+    this.hidden = new Set(Array.isArray(data.hidden) ? data.hidden : []);
+    this.lockedLayers = new Set(Array.isArray(data.lockedLayers) ? data.lockedLayers : []);
+    this.hiddenTextLayers = new Set(Array.isArray(data.hiddenTextLayers) ? data.hiddenTextLayers : []);
+    this.hiddenPointNameLayers = new Set(Array.isArray(data.hiddenPointNameLayers) ? data.hiddenPointNameLayers : []);
+    this.hiddenBalastroLayers = new Set(Array.isArray(data.hiddenBalastroLayers) ? data.hiddenBalastroLayers : []);
+    this.savedPoints = Array.isArray(data.savedPoints) ? data.savedPoints.slice() : [];
+    if (data.projection) this.projection = data.projection;
+    if (Number.isFinite(data.lineWidthScale)) this.lineWidthScale = data.lineWidthScale;
+    if (Number.isFinite(data.textScale)) this.textScale = data.textScale;
+    this.showGrid = !!data.showGrid;
+    this.showAreas = !!data.showAreas;
+    this.showPointNames = !!data.showPointNames;
+    this.showBalastro = data.showBalastro !== false;
+    this.undoStack = [];
+    this.layerChangeHistory = [];
+    this.clearSelection();
+    this.rebuildSpatialIndex();
+
+    if (data.camera && Number.isFinite(data.camera.zoom) && data.camera.zoom > 0) {
+      this.zoom = data.camera.zoom;
+      this.ox = Number.isFinite(data.camera.ox) ? data.camera.ox : 0;
+      this.oy = Number.isFinite(data.camera.oy) ? data.camera.oy : 0;
+    } else if (this.entities.length > 0 || this.savedPoints.length > 0) {
+      this.fitToScreen(false);
+    }
+
+    this.requestRender();
+    this.notifySavedPointsChanged();
+    this.notifyEntitiesChanged();
+    return {
+      success: true,
+      entityCount: this.entities.length,
+      layerCount: this.layers.length,
+      savedPointsCount: this.savedPoints.length,
+      projection: this.projection
+    };
+  }
+
+  // Proje istatistik özeti
+  getProjectStats() {
+    const byKind = { Polygon: 0, Line: 0, Polyline: 0, Point: 0, Text: 0, Arc: 0, Circle: 0, Symbol: 0, Other: 0 };
+    let totalArea = 0;
+    let totalLineLength = 0;
+    for (let i = 0; i < this.entities.length; i++) {
+      const e = this.entities[i];
+      if (byKind[e.kind] !== undefined) byKind[e.kind]++;
+      else byKind.Other++;
+      if (e.kind === "Polygon" && e.points && e.points.length >= 3) {
+        totalArea += this.calcArea(e.points);
+      } else if ((e.kind === "Line" || e.kind === "Polyline") && e.points && e.points.length >= 2) {
+        totalLineLength += this.calcLength(e.points, false);
+      } else if (e.kind === "Arc" && e.radius > 0) {
+        const ep = this.getEntityEndpoints(e);
+        if (ep) totalLineLength += ep.length;
+      }
+    }
+    const counts = this.layerCounts();
+    let emptyLayers = 0;
+    let visibleLayers = 0;
+    for (let i = 0; i < this.layers.length; i++) {
+      if (!counts.get(i)) emptyLayers++;
+      if (!this.hidden.has(i)) visibleLayers++;
+    }
+    return {
+      totalEntities: this.entities.length,
+      byKind,
+      totalLayers: this.layers.length,
+      visibleLayers,
+      emptyLayers,
+      totalArea,
+      totalLineLength,
+      savedPointsCount: this.savedPoints ? this.savedPoints.length : 0,
+      projection: this.projection || "NONE",
+      bounds: { minX: this.minX, maxX: this.maxX, minY: this.minY, maxY: this.maxY }
+    };
+  }
+
+  // İki tabakayı birleştir (Kaynak -> Hedef)
+  mergeLayers(sourceIdx, targetIdx) {
+    const src = parseInt(sourceIdx, 10);
+    const dst = parseInt(targetIdx, 10);
+    if (!Number.isInteger(src) || !Number.isInteger(dst) || src === dst || src < 0 || dst < 0 || src >= this.layers.length || dst >= this.layers.length) {
+      return { success: false, error: "Lütfen farklı ve geçerli iki tabaka seçin." };
+    }
+    const changes = [];
+    for (let i = 0; i < this.entities.length; i++) {
+      const e = this.entities[i];
+      if (e.layer === src) {
+        e.layer = dst;
+        changes.push({ entity: e, oldLayer: src, newLayer: dst });
+      }
+    }
+    if (changes.length > 0) {
+      this.pushUndoAction({ type: 'layerChanges', label: `Tabaka Birleştir (${this.layerName(src)} → ${this.layerName(dst)})`, changes });
+    }
+    this.hidden.delete(dst);
+    if (this.selected) this.emitSelectionInfo(this.selected);
+    this.requestRender();
+    this.notifyEntitiesChanged();
+    return { success: true, movedCount: changes.length, sourceName: this.layerName(src), targetName: this.layerName(dst) };
+  }
+
+  // İçinde hiç obje olmayan boş tabakaları temizle (indeksleri güvenle yeniden eşle)
+  purgeEmptyLayers() {
+    const counts = this.layerCounts();
+    const keepIndices = [];
+    for (let i = 0; i < this.layers.length; i++) {
+      if ((counts.get(i) || 0) > 0) keepIndices.push(i);
+    }
+    const removedCount = this.layers.length - keepIndices.length;
+    if (removedCount === 0) {
+      return { success: true, removedCount: 0, remainingCount: this.layers.length };
+    }
+
+    // Geri alma için anlık kopya sakla
+    this.pushUndoAction({
+      type: 'snapshot',
+      label: 'Boş Tabakaları Temizle',
+      entities: this.entities.map(e => ({ ...e })),
+      layers: this.layers.slice(),
+      layerColors: this.layerColors.slice(),
+      layerWidths: this.layerWidths.slice(),
+      hidden: Array.from(this.hidden),
+      lockedLayers: Array.from(this.lockedLayers),
+      hiddenTextLayers: Array.from(this.hiddenTextLayers),
+      hiddenPointNameLayers: Array.from(this.hiddenPointNameLayers),
+      hiddenBalastroLayers: Array.from(this.hiddenBalastroLayers)
+    });
+
+    const remap = new Map();
+    const newLayers = [];
+    const newColors = [];
+    const newWidths = [];
+    keepIndices.forEach((oldIdx, newIdx) => {
+      remap.set(oldIdx, newIdx);
+      newLayers.push(this.layers[oldIdx]);
+      newColors.push(this.layerColors[oldIdx]);
+      newWidths.push(this.layerWidths[oldIdx] || 0);
+    });
+
+    const remapSet = (setObj) => {
+      const next = new Set();
+      for (const oldIdx of setObj) {
+        if (remap.has(oldIdx)) next.add(remap.get(oldIdx));
+      }
+      return next;
+    };
+
+    for (let i = 0; i < this.entities.length; i++) {
+      const nl = remap.get(this.entities[i].layer);
+      if (nl !== undefined) this.entities[i].layer = nl;
+    }
+
+    this.layers = newLayers;
+    this.layerColors = newColors;
+    this.layerWidths = newWidths;
+    this.hidden = remapSet(this.hidden);
+    this.lockedLayers = remapSet(this.lockedLayers);
+    this.hiddenTextLayers = remapSet(this.hiddenTextLayers);
+    this.hiddenPointNameLayers = remapSet(this.hiddenPointNameLayers);
+    this.hiddenBalastroLayers = remapSet(this.hiddenBalastroLayers);
+    this.isolateState = null;
+
+    if (this.selected) this.emitSelectionInfo(this.selected);
+    this.requestRender();
+    this.notifyEntitiesChanged();
+    return { success: true, removedCount, remainingCount: newLayers.length };
+  }
+
+  // Belirli bir tabakayı geri alınabilir şekilde sil (objeleri silerek veya başka tabakaya taşıyarak)
+  deleteLayer(layerIdx, options = {}) {
+    const idx = parseInt(layerIdx, 10);
+    const counts = this.layerCounts();
+    const existsInList = Number.isInteger(idx) && idx >= 0 && idx < this.layers.length;
+    const entityCount = counts.get(idx) || 0;
+
+    if (!existsInList && entityCount === 0) {
+      return { success: false, error: "Geçersiz tabaka seçildi." };
+    }
+    if (this.lockedLayers && this.lockedLayers.has(idx) && !options.force) {
+      return { success: false, error: `"${this.layerName(idx)}" tabakası kilitli. Silmek için önce kilidi açın.` };
+    }
+
+    const mode = options.mode === 'move_entities' ? 'move_entities' : 'delete_entities';
+    let targetIdx = null;
+    if (mode === 'move_entities' && entityCount > 0) {
+      targetIdx = parseInt(options.targetLayerIdx, 10);
+      if (!Number.isInteger(targetIdx) || targetIdx < 0 || targetIdx >= this.layers.length || targetIdx === idx) {
+        return { success: false, error: "Objelerin taşınacağı geçerli ve farklı bir hedef tabaka seçin." };
+      }
+    }
+
+    const deletedName = this.layerName(idx);
+    const targetName = targetIdx !== null ? this.layerName(targetIdx) : null;
+
+    // Geri alma için tam proje anlık kopyası sakla
+    this.pushUndoAction({
+      type: 'snapshot',
+      label: `Tabaka Sil (${deletedName})`,
+      entities: this.entities.map(e => ({ ...e })),
+      layers: this.layers.slice(),
+      layerColors: this.layerColors.slice(),
+      layerWidths: this.layerWidths.slice(),
+      hidden: Array.from(this.hidden),
+      lockedLayers: Array.from(this.lockedLayers),
+      hiddenTextLayers: Array.from(this.hiddenTextLayers),
+      hiddenPointNameLayers: Array.from(this.hiddenPointNameLayers),
+      hiddenBalastroLayers: Array.from(this.hiddenBalastroLayers)
+    });
+
+    let affectedEntities = 0;
+    if (mode === 'move_entities' && targetIdx !== null) {
+      for (let i = 0; i < this.entities.length; i++) {
+        if (this.entities[i].layer === idx) {
+          this.entities[i].layer = targetIdx;
+          affectedEntities++;
+        }
+      }
+    } else {
+      const prevLen = this.entities.length;
+      this.entities = this.entities.filter(e => e.layer !== idx);
+      affectedEntities = prevLen - this.entities.length;
+    }
+
+    if (existsInList) {
+      this.layers.splice(idx, 1);
+      if (this.layerColors.length > idx) this.layerColors.splice(idx, 1);
+      if (this.layerWidths.length > idx) this.layerWidths.splice(idx, 1);
+
+      const shiftSet = (setObj) => {
+        const next = new Set();
+        for (const v of setObj) {
+          if (v === idx) continue;
+          next.add(v > idx ? v - 1 : v);
+        }
+        return next;
+      };
+
+      for (let i = 0; i < this.entities.length; i++) {
+        if (this.entities[i].layer > idx) {
+          this.entities[i].layer -= 1;
+        }
+      }
+
+      this.hidden = shiftSet(this.hidden);
+      this.lockedLayers = shiftSet(this.lockedLayers);
+      this.hiddenTextLayers = shiftSet(this.hiddenTextLayers);
+      this.hiddenPointNameLayers = shiftSet(this.hiddenPointNameLayers);
+      this.hiddenBalastroLayers = shiftSet(this.hiddenBalastroLayers);
+      if (targetIdx !== null) {
+        const remappedTarget = targetIdx > idx ? targetIdx - 1 : targetIdx;
+        this.hidden.delete(remappedTarget);
+      }
+    } else {
+      this.hidden.delete(idx);
+      this.lockedLayers.delete(idx);
+      this.hiddenTextLayers.delete(idx);
+      this.hiddenPointNameLayers.delete(idx);
+      this.hiddenBalastroLayers.delete(idx);
+    }
+
+    this.isolateState = null;
+    this.layerChangeHistory = [];
+
+    if (this.selected && !this.entities.includes(this.selected)) {
+      this.clearSelection();
+    } else if (this.selected) {
+      this.emitSelectionInfo(this.selected);
+    }
+    if (Array.isArray(this.boxSelectedEntities) && this.boxSelectedEntities.length > 0) {
+      const alive = new Set(this.entities);
+      this.boxSelectedEntities = this.boxSelectedEntities.filter(e => alive.has(e));
+    }
+
+    this.rebuildSpatialIndex();
+    this.requestRender();
+    this.notifyEntitiesChanged();
+
+    return {
+      success: true,
+      deletedName,
+      mode,
+      affectedEntities,
+      targetName,
+      remainingLayers: this.layers.length
+    };
+  }
+
+  // Seçili objeyi (veya kutu ile seçilenleri) geri alınabilir şekilde çizimden sil
+  deleteSelectedEntities(includeBoxSelection = false) {
+    const targets = (includeBoxSelection && this.boxSelectedEntities && this.boxSelectedEntities.length > 0)
+      ? this.boxSelectedEntities.slice()
+      : (this.selected ? [this.selected] : []);
+    if (targets.length === 0) return { success: false, deletedCount: 0 };
+
+    const targetSet = new Set(targets);
+    const removedItems = [];
+    for (let i = 0; i < this.entities.length; i++) {
+      if (targetSet.has(this.entities[i])) {
+        removedItems.push({ index: i, entity: this.entities[i] });
+      }
+    }
+    if (removedItems.length === 0) return { success: false, deletedCount: 0 };
+
+    this.entities = this.entities.filter(e => !targetSet.has(e));
+    this.pushUndoAction({ type: 'removeEntities', label: `Obje Silme (${removedItems.length})`, items: removedItems });
+    this.clearSelection();
+    this.rebuildSpatialIndex();
+    this.requestRender();
+    this.notifyEntitiesChanged();
+    return { success: true, deletedCount: removedItems.length };
+  }
+
+  // Tüm tabaka ve genel çizgi kalınlıklarını sıfırla
+  resetAllLayerWidths() {
+    this.layerWidths = (this.layers || []).map(() => 0);
+    this.lineWidthScale = 1.0;
+    for (let i = 0; i < this.entities.length; i++) {
+      if (this.entities[i].lineWidth !== undefined) delete this.entities[i].lineWidth;
+    }
+    this.requestRender();
+    return true;
+  }
+
+  // Seçili Çizgi / Kırık Hata Paralel (Offset) At (Sol / Sağ / Çift Taraf)
+  offsetSelectedLine(distanceMeters, side = "left", layerName = "PARALEL_HAT") {
+    const e = this.selected;
+    if (!e || (e.kind !== "Line" && e.kind !== "Polyline") || !e.points || e.points.length < 2) {
+      return { success: false, error: "Lütfen önce paralel atmak istediğiniz bir Çizgi veya Kırık Hat seçin." };
+    }
+    const dist = parseFloat(distanceMeters);
+    if (!Number.isFinite(dist) || dist <= 0) {
+      return { success: false, error: "Lütfen 0'dan büyük geçerli bir paralel mesafesi (metre) girin." };
+    }
+
+    const computeOneSide = (pts, signedD) => {
+      const segs = [];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i], b = pts[i + 1];
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const len = Math.hypot(dx, dy);
+        if (len < 1e-6) continue;
+        // Sol normal: (-dy/len, dx/len)
+        const nx = (-dy / len) * signedD;
+        const ny = (dx / len) * signedD;
+        segs.push({
+          ax: a.x + nx, ay: a.y + ny, az: a.z || 0,
+          bx: b.x + nx, by: b.y + ny, bz: b.z || 0,
+          dx, dy
+        });
+      }
+      if (segs.length === 0) return [];
+      const out = [{ x: segs[0].ax, y: segs[0].ay, z: segs[0].az }];
+      for (let i = 0; i < segs.length - 1; i++) {
+        const s1 = segs[i], s2 = segs[i + 1];
+        const cross = s1.dx * s2.dy - s1.dy * s2.dx;
+        if (Math.abs(cross) < 1e-6) {
+          out.push({ x: s1.bx, y: s1.by, z: s1.bz });
+        } else {
+          const rx = s2.ax - s1.ax;
+          const ry = s2.ay - s1.ay;
+          const t = (rx * s2.dy - ry * s2.dx) / cross;
+          const ix = s1.ax + t * s1.dx;
+          const iy = s1.ay + t * s1.dy;
+          // Keskin açıda aşırı sivri miter patlamasını önle
+          const origV = pts[i + 1];
+          if (Math.hypot(ix - origV.x, iy - origV.y) > Math.abs(signedD) * 4.0) {
+            out.push({ x: s1.bx, y: s1.by, z: s1.bz });
+            out.push({ x: s2.ax, y: s2.ay, z: s2.az });
+          } else {
+            out.push({ x: ix, y: iy, z: s1.bz });
+          }
+        }
+      }
+      const last = segs[segs.length - 1];
+      out.push({ x: last.bx, y: last.by, z: last.bz });
+      return out;
+    };
+
+    const targetLayer = (layerName && layerName.trim()) ? layerName.trim() : "PARALEL_HAT";
+    let layerIdx = this.layers.indexOf(targetLayer);
+    if (layerIdx === -1) layerIdx = this.addNewLayer(targetLayer, "#0284c7");
+    this.hidden.delete(layerIdx);
+
+    const sides = (side === "both") ? [dist, -dist] : (side === "right" ? [-dist] : [dist]);
+    const created = [];
+    for (const sd of sides) {
+      const offPts = computeOneSide(e.points, sd);
+      if (offPts.length >= 2) {
+        const newEnt = {
+          kind: offPts.length === 2 ? "Line" : "Polyline",
+          layer: layerIdx,
+          points: offPts,
+          text: "",
+          meta: { isOffset: true, distance: dist }
+        };
+        this.entities.push(newEnt);
+        created.push(newEnt);
+      }
+    }
+
+    if (created.length === 0) {
+      return { success: false, error: "Paralel hat oluşturulamadı." };
+    }
+
+    this.pushUndoAction({ type: 'addEntities', label: `Paralel Hat (${dist} m)`, entities: created });
+    this.rebuildSpatialIndex();
+    this.selected = created[0];
+    this.emitSelectionInfo(this.selected);
+    this.requestRender();
+    this.notifyEntitiesChanged();
+    return { success: true, count: created.length, layerName: targetLayer, entities: created };
+  }
+
+  // Seçili Kırık Hattı Kapalı Alana (Polygon) veya Kapalı Alanı Kenar Çizgilerine (Line) Dönüştür
+  convertSelectedGeometry() {
+    const e = this.selected;
+    if (!e || !e.points) {
+      return { success: false, error: "Lütfen önce bir Kırık Hat veya Kapalı Alan seçin." };
+    }
+    const idx = this.entities.indexOf(e);
+    if (idx === -1) return { success: false, error: "Seçili obje projede bulunamadı." };
+
+    if (e.kind === "Polyline" || e.kind === "Line") {
+      if (e.points.length < 3) {
+        return { success: false, error: "Kapalı alana dönüştürmek için çizginin en az 3 kırık noktası olmalıdır." };
+      }
+      const newPoly = {
+        kind: "Polygon",
+        layer: e.layer,
+        points: e.points.map(p => ({ x: p.x, y: p.y, z: p.z || 0 })),
+        text: e.text || "",
+        lineWidth: e.lineWidth
+      };
+      this.entities.splice(idx, 1, newPoly);
+      this.pushUndoAction({ type: 'replaceEntity', label: 'Çizgiden Alan Oluştur', oldEntity: e, newEntities: [newPoly] });
+      this.rebuildSpatialIndex();
+      this.selected = newPoly;
+      this.emitSelectionInfo(newPoly);
+      this.requestRender();
+      this.notifyEntitiesChanged();
+      return {
+        success: true,
+        action: 'toPolygon',
+        area: this.calcArea(newPoly.points),
+        perimeter: this.calcPerimeter(newPoly.points)
+      };
+    }
+
+    if (e.kind === "Polygon") {
+      if (e.points.length < 3) return { success: false, error: "Poligonda yeterli köşe yok." };
+      let pts = e.points.slice();
+      if (pts.length > 2 && Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y) < 0.001) {
+        pts = pts.slice(0, pts.length - 1);
+      }
+      const lines = [];
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % pts.length];
+        if (Math.hypot(a.x - b.x, a.y - b.y) < 1e-6) continue;
+        lines.push({
+          kind: "Line",
+          layer: e.layer,
+          points: [{ x: a.x, y: a.y, z: a.z || 0 }, { x: b.x, y: b.y, z: b.z || 0 }],
+          text: "",
+          lineWidth: e.lineWidth
+        });
+      }
+      this.entities.splice(idx, 1, ...lines);
+      this.pushUndoAction({ type: 'replaceEntity', label: 'Alanı Çizgilere Ayır', oldEntity: e, newEntities: lines });
+      this.rebuildSpatialIndex();
+      this.selected = lines[0] || null;
+      this.emitSelectionInfo(this.selected);
+      this.requestRender();
+      this.notifyEntitiesChanged();
+      return { success: true, action: 'toLines', count: lines.length };
+    }
+
+    return { success: false, error: "Bu dönüşüm yalnızca Kırık Hat veya Kapalı Alan objelerinde uygulanır." };
+  }
+
+  // Aktif ölçüm/çizim noktalarını projeye kalıcı CAD objesi olarak ekle
+  commitMeasureAsEntity(kind = "Polyline", layerName = "") {
+    const isPoly = (kind === "Polygon");
+    const minPts = isPoly ? 3 : 2;
+    if (!this.measurePts || this.measurePts.length < minPts) {
+      return { success: false, error: isPoly ? "En az 3 köşe işaretleyin." : "En az 2 nokta işaretleyin." };
+    }
+    const targetLayer = (layerName && layerName.trim()) ? layerName.trim() : (isPoly ? "CIZIM_ALAN" : "CIZIM_HAT");
+    let layerIdx = this.layers.indexOf(targetLayer);
+    if (layerIdx === -1) layerIdx = this.addNewLayer(targetLayer, isPoly ? "#ea580c" : "#0284c7");
+    this.hidden.delete(layerIdx);
+
+    const pts = this.measurePts.map(p => ({ x: p.x, y: p.y, z: p.z || 0 }));
+    const entKind = (!isPoly && pts.length === 2) ? "Line" : (isPoly ? "Polygon" : "Polyline");
+    const area = isPoly ? this.calcArea(pts) : 0;
+    const len = isPoly ? this.calcPerimeter(pts) : this.calcLength(pts, false);
+    const newEnt = {
+      kind: entKind,
+      layer: layerIdx,
+      points: pts,
+      text: isPoly ? `ALAN ${area.toFixed(2)} m²` : "",
+      meta: { drawnByUser: true, createdDate: new Date().toISOString() }
+    };
+
+    this.entities.push(newEnt);
+    this.pushUndoAction({ type: 'addEntities', label: isPoly ? 'Alan Çizimi' : 'Çizgi Çizimi', entities: [newEnt] });
+    this.measurePts = [];
+    this.measureHoverPt = null;
+    this.measureFinished = false;
+    this.rebuildSpatialIndex();
+    this.selected = newEnt;
+    this.emitSelectionInfo(newEnt);
+    this.requestRender();
+    this.notifyEntitiesChanged();
+    return { success: true, entity: newEnt, kind: entKind, layerName: targetLayer, area, length: len, count: pts.length };
+  }
+
+  // Metrik Koordinat Izgarası (Y-Sağa / X-Yukarı Grid)
+  drawCoordinateGrid(ctx) {
+    const pxPerMeter = this.bs() * this.zoom;
+    if (!Number.isFinite(pxPerMeter) || pxPerMeter <= 1e-9) return;
+
+    // 1-2-5 adım seçimi (~100-180 px aralık hedefle)
+    const targetWorld = 120 / pxPerMeter;
+    const pow10 = Math.pow(10, Math.floor(Math.log10(Math.max(1e-6, targetWorld))));
+    let step = pow10;
+    if (targetWorld / pow10 >= 5) step = pow10 * 5;
+    else if (targetWorld / pow10 >= 2) step = pow10 * 2;
+
+    const tl = this.worldAt(0, 0);
+    const br = this.worldAt(this.width, this.height);
+    const minX = Math.min(tl.x, br.x);
+    const maxX = Math.max(tl.x, br.x);
+    const minY = Math.min(tl.y, br.y);
+    const maxY = Math.max(tl.y, br.y);
+
+    const startX = Math.ceil(minX / step) * step;
+    const startY = Math.ceil(minY / step) * step;
+    const isLight = (this.theme === "light" && !this.satelliteEnabled);
+
+    ctx.save();
+    ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.09)" : "rgba(255, 255, 255, 0.14)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+
+    const xTicks = [];
+    for (let x = startX, guard = 0; x <= maxX && guard < 120; x += step, guard++) {
+      const px = Math.round(this.sx(x, minY)) + 0.5;
+      ctx.moveTo(px, 0);
+      ctx.lineTo(px, this.height);
+      xTicks.push({ px, val: x });
+    }
+    const yTicks = [];
+    for (let y = startY, guard = 0; y <= maxY && guard < 120; y += step, guard++) {
+      const py = Math.round(this.sy(minX, y)) + 0.5;
+      ctx.moveTo(0, py);
+      ctx.lineTo(this.width, py);
+      yTicks.push({ py, val: y });
+    }
+    ctx.stroke();
+
+    // Kenar koordinat etiketleri (Y: Sağa üstte, X: Yukarı solda)
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Consolas, monospace";
+    const fmt = (v) => (step < 1 ? v.toFixed(1) : Math.round(v).toString());
+    const bg = isLight ? "rgba(255,255,255,0.86)" : "rgba(15,23,42,0.78)";
+    const fg = isLight ? "#475569" : "#cbd5e1";
+
+    ctx.textBaseline = "top";
+    ctx.textAlign = "center";
+    for (const t of xTicks) {
+      if (t.px < 60 || t.px > this.width - 60) continue;
+      const lbl = `Y:${fmt(t.val)}`;
+      const tw = ctx.measureText(lbl).width + 6;
+      ctx.fillStyle = bg;
+      ctx.fillRect(t.px - tw / 2, 4, tw, 14);
+      ctx.fillStyle = fg;
+      ctx.fillText(lbl, t.px, 6);
+    }
+
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    for (const t of yTicks) {
+      if (t.py < 28 || t.py > this.height - 45) continue;
+      const lbl = `X:${fmt(t.val)}`;
+      const tw = ctx.measureText(lbl).width + 6;
+      ctx.fillStyle = bg;
+      ctx.fillRect(4, t.py - 7, tw, 14);
+      ctx.fillStyle = fg;
+      ctx.fillText(lbl, 7, t.py);
+    }
+    ctx.restore();
+  }
+
   selectLayerEntities(layerIdx) {
     let firstPoly = null;
     let count = 0;
@@ -906,15 +2151,24 @@ export class CadView {
     }
     if (firstPoly) {
       this.selected = firstPoly;
+      const p0 = (firstPoly.points && firstPoly.points[0]) ? firstPoly.points[0] : { x: 0, y: 0 };
+      const perimeter = this.calcLength(firstPoly.points, true);
       if (this.onSelectionChanged) {
         this.onSelectionChanged({
+          entity: firstPoly,
           kind: firstPoly.kind,
           layer: layerIdx,
           layerName: this.layerName(layerIdx),
+          layerColor: this.color(layerIdx),
+          text: firstPoly.text || '',
+          x: p0.x,
+          y: p0.y,
           area: this.calcArea(firstPoly.points),
-          perimeter: this.calcLength(firstPoly.points, true),
+          perimeter,
+          length: perimeter,
           pointsCount: firstPoly.points.length,
-          allCount: count
+          allCount: count,
+          queryMode: this.queryMode
         });
       }
       this.zoomToLayer(layerIdx);
@@ -953,12 +2207,27 @@ export class CadView {
 
   setQueryMode(mode) {
     this.queryMode = mode;
+    this.drawCommitTarget = null;
     this.measurePts = [];
     this.measureHoverPt = null;
     this.measureFinished = false;
     this.clearSelection();
     this.updateCursor();
     if (this.onMeasureInfo) this.onMeasureInfo(this.queryModeName());
+  }
+
+  startDrawMode(kind = "Polyline", layerName = "") {
+    const isPoly = (kind === "Polygon");
+    this.setQueryMode(isPoly ? this.QueryMode.FREE_AREA : this.QueryMode.POLYLINE);
+    this.drawCommitTarget = {
+      kind: isPoly ? "Polygon" : "Polyline",
+      layerName: (layerName && layerName.trim()) ? layerName.trim() : (isPoly ? "CIZIM_ALAN" : "CIZIM_HAT")
+    };
+    if (this.onMeasureInfo) {
+      this.onMeasureInfo(isPoly
+        ? `⬟ ÇİZİM MODU: Kapalı Alan (${this.drawCommitTarget.layerName}) • Köşeleri tıklayın, bitirmek için Çift Tık / Sağ Tık`
+        : `✏️ ÇİZİM MODU: Çizgi / Kırık Hat (${this.drawCommitTarget.layerName}) • Noktaları tıklayın, bitirmek için Çift Tık / Sağ Tık`);
+    }
   }
 
   updateCursor() {
@@ -970,7 +2239,7 @@ export class CadView {
       this.canvas.style.cursor = "grab";
       return;
     }
-    if (this.zoomWindow || this.boxSelect) {
+    if (this.zoomWindow || this.boxSelect || this.printWindow) {
       this.canvas.style.cursor = "crosshair";
       return;
     }
@@ -998,12 +2267,14 @@ export class CadView {
       case this.QueryMode.COORDINATE: return "Koordinat";
       case this.QueryMode.POINT_CAPTURE: return "Nokta Yakala";
       case this.QueryMode.LENGTH_LABEL: return "Uzunluk Yazdır";
+      case this.QueryMode.TKGM_PICK: return "📍 Tıkla Parsel Göster (TKGM) • Haritada istediğiniz yere tıklayın (Çıkmak için Esc)";
       default: return this.queryMode;
     }
   }
 
   clearSelection() {
     this.selected = null;
+    this.boxSelectedEntities = [];
     if (this.onSelectionChanged) this.onSelectionChanged(null);
     this.requestRender();
   }
@@ -1018,6 +2289,13 @@ export class CadView {
 
   finishMeasure() {
     if (this.queryMode === this.QueryMode.POLYLINE && this.measurePts.length >= 2) {
+      if (this.drawCommitTarget && this.drawCommitTarget.kind === 'Polyline') {
+        const res = this.commitMeasureAsEntity('Polyline', this.drawCommitTarget.layerName || 'CIZIM_HAT');
+        if (res.success && this.onMeasureInfo) {
+          this.onMeasureInfo(`✔ ÇİZİME EKLENDİ (${res.layerName}) • ${res.count} Nokta • Uzunluk: ${res.length.toFixed(2)} m (Yeni hat çizebilir veya Esc ile çıkabilirsiniz)`);
+        }
+        return res.success;
+      }
       this.measureFinished = true;
       this.measureHoverPt = null;
       const total = this.calcLength(this.measurePts, false);
@@ -1027,6 +2305,13 @@ export class CadView {
       }
       return true;
     } else if (this.queryMode === this.QueryMode.FREE_AREA && this.measurePts.length >= 3) {
+      if (this.drawCommitTarget && this.drawCommitTarget.kind === 'Polygon') {
+        const res = this.commitMeasureAsEntity('Polygon', this.drawCommitTarget.layerName || 'CIZIM_ALAN');
+        if (res.success && this.onMeasureInfo) {
+          this.onMeasureInfo(`✔ ALAN ÇİZİME EKLENDİ (${res.layerName}) • Alan: ${res.area.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} m² • Çevre: ${res.length.toFixed(2)} m`);
+        }
+        return res.success;
+      }
       this.measureFinished = true;
       this.measureHoverPt = null;
       const area = this.calcArea(this.measurePts);
@@ -1139,6 +2424,14 @@ export class CadView {
     if (this.onMeasureInfo) this.onMeasureInfo("Uzunluk yazıları temizlendi");
   }
 
+  notifySavedPointsChanged() {
+    if (typeof this.onSavedPointsChanged === "function") {
+      try {
+        this.onSavedPointsChanged(this.savedPoints);
+      } catch (e) {}
+    }
+  }
+
   saveCurrentPoint() {
     let p = null;
     if (this.measurePts.length > 0) {
@@ -1147,39 +2440,401 @@ export class CadView {
       p = { x: this.lastWorldX, y: this.lastWorldY };
     }
     if (p) {
-      this.savedPoints.push({ x: p.x, y: p.y });
+      const nextNo = this.getNextGeneratedPointNumber("N");
+      const name = `N${nextNo}`;
+      this.savedPoints.push({ x: p.x, y: p.y, z: p.z || 0, name, note: "" });
       this.requestRender();
+      this.notifySavedPointsChanged();
       if (this.onMeasureInfo) {
-        this.onMeasureInfo(`N${this.savedPoints.length} • Y ${p.y.toFixed(3)} • X ${p.x.toFixed(3)}`);
+        this.onMeasureInfo(`${name} • Y (Sağa): ${p.x.toFixed(3)} • X (Yukarı): ${p.y.toFixed(3)}`);
       }
     }
     return p;
   }
 
-  addSavedPoint(y, x) {
-    this.savedPoints.push({ x, y });
+  addSavedPoint(easting, northing, z = 0, name = "", note = "") {
+    if (!Number.isFinite(easting) || !Number.isFinite(northing)) return -1;
+    const ptName = (name && String(name).trim()) ? String(name).trim() : `N${this.getNextGeneratedPointNumber("N")}`;
+    const ptZ = Number.isFinite(parseFloat(z)) ? parseFloat(z) : 0;
+    this.savedPoints.push({
+      x: easting,
+      y: northing,
+      z: ptZ,
+      name: ptName,
+      note: note ? String(note).trim() : ""
+    });
+    if (this.entities.length === 0) {
+      this.computeBounds();
+    }
     this.requestRender();
+    this.notifySavedPointsChanged();
     return this.savedPoints.length;
+  }
+
+  updateSavedPoint(index, patch = {}) {
+    const p = this.savedPoints[index];
+    if (!p) return false;
+    if (patch.name !== undefined) {
+      p.name = String(patch.name).trim() || p.name || `N${index + 1}`;
+    }
+    if (patch.x !== undefined && Number.isFinite(parseFloat(patch.x))) {
+      p.x = parseFloat(patch.x);
+    }
+    if (patch.y !== undefined && Number.isFinite(parseFloat(patch.y))) {
+      p.y = parseFloat(patch.y);
+    }
+    if (patch.z !== undefined && Number.isFinite(parseFloat(patch.z))) {
+      p.z = parseFloat(patch.z);
+    }
+    if (patch.note !== undefined) {
+      p.note = String(patch.note).trim();
+    }
+    if (this.entities.length === 0) {
+      this.computeBounds();
+    }
+    this.requestRender();
+    this.notifySavedPointsChanged();
+    return true;
   }
 
   removeSavedPoint(index) {
     if (index >= 0 && index < this.savedPoints.length) {
       this.savedPoints.splice(index, 1);
       this.requestRender();
+      this.notifySavedPointsChanged();
     }
   }
 
   clearSavedPoints() {
     this.savedPoints = [];
     this.requestRender();
+    this.notifySavedPointsChanged();
+  }
+
+  renumberSavedPoints(prefix = "N", startNo = 1) {
+    const pref = (prefix && String(prefix).trim()) ? String(prefix).trim() : "N";
+    let num = Math.max(1, parseInt(startNo, 10) || 1);
+    for (let i = 0; i < this.savedPoints.length; i++) {
+      this.savedPoints[i].name = `${pref}${num++}`;
+    }
+    this.requestRender();
+    this.notifySavedPointsChanged();
+    return this.savedPoints.length;
   }
 
   zoomToSavedPoint(index) {
     const p = this.savedPoints[index];
     if (!p) return false;
-    const span = Math.max(1.0, Math.max(this.maxX - this.minX, this.maxY - this.minY)) / 40.0;
-    this.zoomToBounds(p.x - span, p.x + span, p.y - span, p.y + span);
-    return true;
+    if (this.entities.length === 0) {
+      this.computeBounds();
+    }
+    const lbl = p.name || `N${index + 1}`;
+    return this.zoomToCoordinate(p.x, p.y, null, lbl);
+  }
+
+  // Çizimdeki (NCZ) tüm Point objelerini listele (opsiyonel tabaka filtresi)
+  getDrawingPoints(layerFilter = "ALL") {
+    const out = [];
+    const wantLayer = (layerFilter !== "ALL" && layerFilter !== null && layerFilter !== undefined && layerFilter !== "")
+      ? parseInt(layerFilter, 10)
+      : null;
+    for (let i = 0; i < this.entities.length; i++) {
+      const e = this.entities[i];
+      if (e.kind !== "Point" || !e.points || !e.points[0]) continue;
+      if (wantLayer !== null && e.layer !== wantLayer) continue;
+      const p = e.points[0];
+      out.push({
+        entityIndex: i,
+        name: (e.text && e.text.trim()) ? e.text.trim() : `P${out.length + 1}`,
+        x: p.x,
+        y: p.y,
+        z: Number.isFinite(p.z) ? p.z : 0,
+        layer: e.layer,
+        layerName: this.layerName(e.layer),
+        color: this.color(e.layer)
+      });
+    }
+    return out;
+  }
+
+  // Çizimdeki Point objelerini kayıtlı nokta listesine aktar (tekrarları atla)
+  importDrawingPointsToSaved(layerFilter = "ALL", maxCount = 5000) {
+    const pts = this.getDrawingPoints(layerFilter);
+    let added = 0;
+    for (let i = 0; i < pts.length && added < maxCount; i++) {
+      const p = pts[i];
+      const dup = this.savedPoints.some(sp => Math.hypot(sp.x - p.x, sp.y - p.y) < 0.001);
+      if (!dup) {
+        this.savedPoints.push({
+          x: p.x,
+          y: p.y,
+          z: p.z || 0,
+          name: p.name,
+          note: p.layerName
+        });
+        added++;
+      }
+    }
+    if (added > 0) {
+      this.requestRender();
+      this.notifySavedPointsChanged();
+    }
+    return { added, totalFound: pts.length };
+  }
+
+  // NCN / TXT / CSV metninden toplu nokta ayrıştırıcı (Türkçe Y-Sağa, X-Yukarı standardı)
+  parseCoordinateText(rawText, defaultPrefix = "N") {
+    if (!rawText || !String(rawText).trim()) return [];
+    const lines = String(rawText).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    const results = [];
+    let autoNo = this.getNextGeneratedPointNumber(defaultPrefix || "N");
+
+    const toNum = (tok) => {
+      if (tok === undefined || tok === null) return NaN;
+      let s = String(tok).trim().replace(/^["']|["']$/g, "");
+      if (!s) return NaN;
+      // Sadece tek virgül varsa ve nokta yoksa ondalık virgülü noktaya çevir (örn: 500123,45)
+      if (s.includes(",") && !s.includes(".")) {
+        s = s.replace(",", ".");
+      }
+      if (!/^[+-]?\d+(\.\d+)?$/.test(s)) return NaN;
+      return parseFloat(s);
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+
+      // Ayırıcı algıla: noktalı virgül, tab, virgül (3+ sütun) veya boşluk
+      let parts = [];
+      if (line.includes(";")) {
+        parts = line.split(";").map(s => s.trim()).filter(Boolean);
+      } else if (line.includes("\t")) {
+        parts = line.split("\t").map(s => s.trim()).filter(Boolean);
+      } else if ((line.match(/,/g) || []).length >= 2) {
+        parts = line.split(",").map(s => s.trim()).filter(Boolean);
+      } else {
+        parts = line.split(/\s+/).filter(Boolean);
+      }
+      if (parts.length < 2) continue;
+
+      const n0 = toNum(parts[0]);
+      const n1 = toNum(parts[1]);
+      const n2 = parts.length >= 3 ? toNum(parts[2]) : NaN;
+      const n3 = parts.length >= 4 ? toNum(parts[3]) : NaN;
+
+      // Başlık satırını atla (hiç sayısal koordinat çifti yok)
+      let name = "", yVal = NaN, xVal = NaN, zVal = 0, note = "";
+
+      if (!Number.isFinite(n0) && Number.isFinite(n1) && Number.isFinite(n2)) {
+        // Biçim: NoktaAdı  Y  X  [Z]  [Açıklama]
+        name = parts[0].replace(/^["']|["']$/g, "");
+        yVal = n1;
+        xVal = n2;
+        if (Number.isFinite(n3)) {
+          zVal = n3;
+          if (parts.length > 4) note = parts.slice(4).join(" ");
+        } else if (parts.length > 3) {
+          note = parts.slice(3).join(" ");
+        }
+      } else if (Number.isFinite(n0) && Number.isFinite(n1) && Number.isFinite(n2) && parts.length >= 3) {
+        // İlk sütun sayısal nokta numarası olabilir (örn: 101 500123.45 4201234.56 1020.5)
+        // Eğer n0 küçük tamsayı (< 100000) ve n1, n2 harita koordinatı gibiyse n0 nokta adıdır
+        if (Math.abs(n0) < 100000 && (Math.abs(n1) > 1000 || Math.abs(n2) > 1000)) {
+          name = parts[0];
+          yVal = n1;
+          xVal = n2;
+          if (Number.isFinite(n3)) {
+            zVal = n3;
+            if (parts.length > 4) note = parts.slice(4).join(" ");
+          }
+        } else {
+          // Biçim: Y  X  Z
+          name = `${defaultPrefix || "N"}${autoNo++}`;
+          yVal = n0;
+          xVal = n1;
+          zVal = n2;
+          if (parts.length > 3) note = parts.slice(3).join(" ");
+        }
+      } else if (Number.isFinite(n0) && Number.isFinite(n1)) {
+        // Biçim: Y  X
+        name = `${defaultPrefix || "N"}${autoNo++}`;
+        yVal = n0;
+        xVal = n1;
+        if (parts.length > 2) note = parts.slice(2).join(" ");
+      } else {
+        continue;
+      }
+
+      if (Number.isFinite(yVal) && Number.isFinite(xVal)) {
+        results.push({ name, x: yVal, y: xVal, z: Number.isFinite(zVal) ? zVal : 0, note });
+      }
+    }
+    return results;
+  }
+
+  // Ayrıştırılmış noktaları listeye (ve isteğe bağlı çizim tabakasına) aktar
+  importPointsToSaved(pointsList, options = {}) {
+    if (!Array.isArray(pointsList) || pointsList.length === 0) {
+      return { success: false, addedSaved: 0, addedDrawing: 0 };
+    }
+    const addToDrawing = options.addToDrawing !== false;
+    const layerName = (options.layerName && String(options.layerName).trim()) ? String(options.layerName).trim() : "ITHAL_NOKTALAR";
+    let layerIdx = -1;
+    if (addToDrawing) {
+      layerIdx = this.layers.indexOf(layerName);
+      if (layerIdx === -1) layerIdx = this.addNewLayer(layerName, "#0ea5e9");
+      this.hidden.delete(layerIdx);
+      this.hiddenBalastroLayers.delete(layerIdx);
+      this.hiddenPointNameLayers.delete(layerIdx);
+      this.showBalastro = true;
+      this.showPointNames = true;
+    }
+
+    let addedSaved = 0;
+    let addedDrawing = 0;
+    for (const p of pointsList) {
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      const name = (p.name && String(p.name).trim()) ? String(p.name).trim() : `N${this.getNextGeneratedPointNumber("N")}`;
+      const z = Number.isFinite(p.z) ? p.z : 0;
+      const dupSaved = this.savedPoints.some(sp => Math.hypot(sp.x - p.x, sp.y - p.y) < 0.001);
+      if (!dupSaved) {
+        this.savedPoints.push({ x: p.x, y: p.y, z, name, note: p.note || "" });
+        addedSaved++;
+      }
+      if (addToDrawing && layerIdx >= 0) {
+        const dupDraw = this.entities.some(ent =>
+          ent.kind === "Point" && ent.layer === layerIdx && ent.points && ent.points[0] &&
+          Math.hypot(ent.points[0].x - p.x, ent.points[0].y - p.y) < 0.001
+        );
+        if (!dupDraw) {
+          this.entities.push({
+            kind: "Point",
+            layer: layerIdx,
+            points: [{ x: p.x, y: p.y, z }],
+            text: name,
+            meta: { imported: true }
+          });
+          addedDrawing++;
+        }
+      }
+    }
+
+    if (addedDrawing > 0) {
+      this.rebuildSpatialIndex();
+    } else if (this.entities.length === 0 && this.savedPoints.length > 0) {
+      this.computeBounds();
+    }
+    this.requestRender();
+    this.notifySavedPointsChanged();
+    return { success: true, addedSaved, addedDrawing, layerName, layerIdx };
+  }
+
+  // Kayıtlı noktalardan çizime Point tabakası aktar
+  pushSavedPointsToDrawingLayer(layerName = "NOKTA_LISTESI") {
+    if (!this.savedPoints || this.savedPoints.length === 0) {
+      return { success: false, added: 0, error: "Listede kayıtlı nokta yok." };
+    }
+    let layerIdx = this.layers.indexOf(layerName);
+    if (layerIdx === -1) layerIdx = this.addNewLayer(layerName, "#0284c7");
+    this.hidden.delete(layerIdx);
+    this.hiddenBalastroLayers.delete(layerIdx);
+    this.hiddenPointNameLayers.delete(layerIdx);
+    this.showBalastro = true;
+    this.showPointNames = true;
+
+    let added = 0;
+    this.savedPoints.forEach((p, idx) => {
+      const name = p.name || `N${idx + 1}`;
+      const dup = this.entities.some(ent =>
+        ent.kind === "Point" && ent.layer === layerIdx && ent.points && ent.points[0] &&
+        Math.hypot(ent.points[0].x - p.x, ent.points[0].y - p.y) < 0.001
+      );
+      if (!dup) {
+        this.entities.push({
+          kind: "Point",
+          layer: layerIdx,
+          points: [{ x: p.x, y: p.y, z: p.z || 0 }],
+          text: name,
+          meta: { fromPointList: true }
+        });
+        added++;
+      }
+    });
+    if (added > 0) this.rebuildSpatialIndex();
+    this.requestRender();
+    return { success: true, added, layerIdx, layerName };
+  }
+
+  // Kayıtlı noktalardan sırasıyla Kırık Hat (Polyline) veya Kapalı Alan (Polygon) oluştur
+  createEntityFromSavedPoints(kind = "Polyline", layerName = "") {
+    const isPoly = (kind === "Polygon");
+    const minPts = isPoly ? 3 : 2;
+    if (!this.savedPoints || this.savedPoints.length < minPts) {
+      return {
+        success: false,
+        error: isPoly
+          ? "Kapalı alan (poligon) oluşturmak için listede en az 3 nokta olmalıdır."
+          : "Çizgi / kırık hat oluşturmak için listede en az 2 nokta olmalıdır."
+      };
+    }
+
+    const targetLayer = (layerName && layerName.trim())
+      ? layerName.trim()
+      : (isPoly ? "NOKTADAN_ALAN" : "NOKTADAN_CIZGI");
+    let layerIdx = this.layers.indexOf(targetLayer);
+    if (layerIdx === -1) {
+      layerIdx = this.addNewLayer(targetLayer, isPoly ? "#ea580c" : "#2563eb");
+    }
+    this.hidden.delete(layerIdx);
+
+    const pts = this.savedPoints.map(p => ({ x: p.x, y: p.y, z: p.z || 0 }));
+    const entKind = (!isPoly && pts.length === 2) ? "Line" : (isPoly ? "Polygon" : "Polyline");
+    const area = isPoly ? this.calcArea(pts) : 0;
+    const len = isPoly ? this.calcPerimeter(pts) : this.calcLength(pts, false);
+
+    const newEnt = {
+      kind: entKind,
+      layer: layerIdx,
+      points: pts,
+      text: isPoly ? `ALAN ${area.toFixed(2)} m²` : "",
+      meta: { fromPointList: true, createdDate: new Date().toISOString() }
+    };
+
+    this.entities.push(newEnt);
+    this.rebuildSpatialIndex();
+    this.selected = newEnt;
+    this.boxSelectedEntities = [];
+    this.emitSelectionInfo(newEnt);
+    this.zoomToSelected();
+    this.requestRender();
+
+    return { success: true, entity: newEnt, kind: entKind, layerName: targetLayer, area, length: len, count: pts.length };
+  }
+
+  // Netcad .NCN formatında dışa aktar (NoktaAdı Y X Z)
+  exportSavedPointsToNcn() {
+    const lines = [];
+    this.savedPoints.forEach((p, idx) => {
+      const name = String(p.name || `N${idx + 1}`).replace(/\s+/g, "_");
+      const yStr = p.x.toFixed(3);
+      const xStr = p.y.toFixed(3);
+      const zStr = (Number.isFinite(p.z) ? p.z : 0).toFixed(3);
+      lines.push(`${name.padEnd(10)} ${yStr.padStart(12)} ${xStr.padStart(12)} ${zStr.padStart(9)}`);
+    });
+    return lines.join("\r\n") + "\r\n";
+  }
+
+  // Excel uyumlu Türkçe CSV formatında dışa aktar (UTF-8 BOM + ;)
+  exportSavedPointsToCsv() {
+    const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const lines = ["SIRA;NOKTA_ADI;Y (SAGA);X (YUKARI);Z (KOT);ACIKLAMA"];
+    this.savedPoints.forEach((p, idx) => {
+      const name = p.name || `N${idx + 1}`;
+      const z = Number.isFinite(p.z) ? p.z : 0;
+      lines.push(`${idx + 1};${esc(name)};${p.x.toFixed(3)};${p.y.toFixed(3)};${z.toFixed(3)};${esc(p.note || "")}`);
+    });
+    return "\uFEFF" + lines.join("\r\n") + "\r\n";
   }
 
   selectedParcelSummary() {
@@ -1221,11 +2876,12 @@ export class CadView {
     let added = 0;
     for (const p of pts) {
       if (!this.savedPoints.some(sp => Math.hypot(sp.x - p.x, sp.y - p.y) < 0.001)) {
-        this.savedPoints.push({ x: p.x, y: p.y });
+        this.savedPoints.push({ x: p.x, y: p.y, z: p.z || 0, name: `N${this.getNextGeneratedPointNumber("N")}`, note: "Parsel Köşesi" });
         added++;
       }
     }
     this.requestRender();
+    if (added > 0) this.notifySavedPointsChanged();
     return added;
   }
 
@@ -1236,7 +2892,7 @@ export class CadView {
     if (Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y) < 0.001) {
       pts = pts.slice(0, pts.length - 1);
     }
-    let s = "No       Y (Kuzey)     X (Doğu)     Kenar      Semt(g)\n";
+    let s = "No       Y (Sağa)      X (Yukarı)   Kenar      Semt(g)\n";
     for (let i = 0; i < pts.length; i++) {
       const a = pts[i];
       const b = pts[(i + 1) % pts.length];
@@ -1245,7 +2901,7 @@ export class CadView {
       let gon = Math.atan2(dx, dy) * 200.0 / Math.PI;
       if (gon < 0) gon += 400.0;
       const len = Math.hypot(dx, dy);
-      s += `N${String(i + 1).padEnd(3)} ${a.y.toFixed(3).padStart(12)} ${a.x.toFixed(3).padStart(12)} ${len.toFixed(3).padStart(9)} ${gon.toFixed(4).padStart(9)}\n`;
+      s += `N${String(i + 1).padEnd(3)} ${a.x.toFixed(3).padStart(12)} ${a.y.toFixed(3).padStart(12)} ${len.toFixed(3).padStart(9)} ${gon.toFixed(4).padStart(9)}\n`;
     }
     return s.trimEnd();
   }
@@ -1278,21 +2934,172 @@ export class CadView {
   }
 
   // İmar Çekme Mesafesi / İç Ofset (Yapı Yaklaşma Sınırı) Hesaplama Motoru
+  // Dış bükey kurplar, iç bükey kurplar, pahlı köşeler ve L-tipi parsellerde kendini kesmeyen (self-intersection-free) temiz poligon üretir
   computePolygonSetback(points, distances) {
     if (!points || points.length < 3) return null;
-    const n = points.length;
 
-    // 1. Alan yönünü (Orientation) belirle (Shoelace formülü)
-    let signedArea = 0;
-    for (let i = 0; i < n; i++) {
-      const a = points[i];
-      const b = points[(i + 1) % n];
-      signedArea += (a.x * b.y - b.x * a.y);
-    }
-    const isCCW = (signedArea > 0);
+    // Yardımcılar
+    const calcSignedArea = (pts) => {
+      let s = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % pts.length];
+        s += (a.x * b.y - b.x * a.y);
+      }
+      return s / 2.0;
+    };
 
-    // 2. Her kenar için içe ötelenmiş doğru denklemini (A*x + B*y + C = 0) kur
+    const pointInPolyWorld = (px, py, poly) => {
+      let inside = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const xi = poly[i].x, yi = poly[i].y;
+        const xj = poly[j].x, yj = poly[j].y;
+        const intersect = ((yi > py) !== (yj > py)) &&
+          (px < (xj - xi) * (py - yi) / ((yj - yi) || 1e-12) + xi);
+        if (intersect) inside = !inside;
+      }
+      return inside;
+    };
+
+    // İçbükey poligonun garanti iç noktası (centroid dışarı düşerse kenar ortasının iç tarafını dener)
+    const getInteriorSamplePoint = (poly, ccw) => {
+      let cx = 0, cy = 0;
+      for (const p of poly) { cx += p.x; cy += p.y; }
+      cx /= poly.length;
+      cy /= poly.length;
+      if (pointInPolyWorld(cx, cy, poly)) return { x: cx, y: cy };
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % poly.length];
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const len = Math.hypot(dx, dy);
+        if (len < 1e-4) continue;
+        const nx = ccw ? -dy / len : dy / len;
+        const ny = ccw ? dx / len : -dx / len;
+        const test = { x: (a.x + b.x) / 2 + nx * 0.05, y: (a.y + b.y) / 2 + ny * 0.05 };
+        if (pointInPolyWorld(test.x, test.y, poly)) return test;
+      }
+      return { x: cx, y: cy };
+    };
+
+    const cleanVertices = (pts) => {
+      if (!pts || pts.length < 3) return [];
+      // 1. Çok yakın ardışık köşeleri birleştir
+      const dedup = [];
+      for (let i = 0; i < pts.length; i++) {
+        const cur = pts[i];
+        if (!Number.isFinite(cur.x) || !Number.isFinite(cur.y)) continue;
+        if (dedup.length === 0 || Math.hypot(cur.x - dedup[dedup.length - 1].x, cur.y - dedup[dedup.length - 1].y) > 1e-3) {
+          dedup.push({ x: cur.x, y: cur.y });
+        }
+      }
+      if (dedup.length > 1 && Math.hypot(dedup[0].x - dedup[dedup.length - 1].x, dedup[0].y - dedup[dedup.length - 1].y) <= 1e-3) {
+        dedup.pop();
+      }
+      if (dedup.length < 3) return dedup;
+
+      // 2. Doğrusal (gereksiz) ara köşeleri sadeleştir
+      const out = [];
+      const m = dedup.length;
+      for (let i = 0; i < m; i++) {
+        const prev = dedup[(i - 1 + m) % m];
+        const cur = dedup[i];
+        const next = dedup[(i + 1) % m];
+        const v1x = cur.x - prev.x, v1y = cur.y - prev.y;
+        const v2x = next.x - cur.x, v2y = next.y - cur.y;
+        const l1 = Math.hypot(v1x, v1y);
+        const l2 = Math.hypot(v2x, v2y);
+        if (l1 < 1e-4 || l2 < 1e-4) continue;
+        const cross = Math.abs((v1x * v2y - v1y * v2x) / (l1 * l2));
+        const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+        if (cross < 1e-4 && dot > 0) continue; // Aynı doğrultuda ara nokta
+        out.push(cur);
+      }
+      return out;
+    };
+
+    // İki doğru parçasının (uç noktalar hariç) gerçek kesişimini bul
+    const segIntersectProper = (a, b, c, d) => {
+      const rX = b.x - a.x, rY = b.y - a.y;
+      const sX = d.x - c.x, sY = d.y - c.y;
+      const denom = rX * sY - rY * sX;
+      if (Math.abs(denom) < 1e-10) return null;
+      const qpx = c.x - a.x, qpy = c.y - a.y;
+      const t = (qpx * sY - qpy * sX) / denom;
+      const u = (qpx * rY - qpy * rX) / denom;
+      const eps = 1e-6;
+      if (t > eps && t < 1 - eps && u > eps && u < 1 - eps) {
+        return { x: a.x + t * rX, y: a.y + t * rY };
+      }
+      return null;
+    };
+
+    // Kendini kesen poligonu kesişim noktalarından bölerek basit alt-döngülere ayır (papyon/düğüm temizliği)
+    const decomposeSimpleLoops = (poly, depth = 0) => {
+      const cleaned = cleanVertices(poly);
+      if (cleaned.length < 3 || depth > 24) return cleaned.length >= 3 ? [cleaned] : [];
+      const m = cleaned.length;
+      for (let i = 0; i < m; i++) {
+        const a = cleaned[i];
+        const b = cleaned[(i + 1) % m];
+        for (let j = i + 2; j < m; j++) {
+          if (i === 0 && j === m - 1) continue; // Komşu kenarlar
+          const c = cleaned[j];
+          const d = cleaned[(j + 1) % m];
+          const hit = segIntersectProper(a, b, c, d);
+          if (hit) {
+            // İki ayrı basit alt-döngü oluştur: [hit, i+1..j] ve [hit, j+1..i]
+            const loop1 = [hit];
+            for (let k = i + 1; k <= j; k++) loop1.push(cleaned[k]);
+            const loop2 = [hit];
+            for (let k = j + 1; k < m; k++) loop2.push(cleaned[k]);
+            for (let k = 0; k <= i; k++) loop2.push(cleaned[k]);
+            return [
+              ...decomposeSimpleLoops(loop1, depth + 1),
+              ...decomposeSimpleLoops(loop2, depth + 1)
+            ];
+          }
+        }
+      }
+      return [cleaned];
+    };
+
+    // Sutherland-Hodgman yarı-düzlem kırpma (Dışbükey poligon ve dışbükey yol kurpları için %100 kesin)
+    const clipPolyByHalfPlane = (poly, A, B, C) => {
+      if (!poly || poly.length < 3) return [];
+      const out = [];
+      const evalFn = (p) => A * p.x + B * p.y + C;
+      const eps = -1e-7;
+      for (let i = 0; i < poly.length; i++) {
+        const curr = poly[i];
+        const next = poly[(i + 1) % poly.length];
+        const dCurr = evalFn(curr);
+        const dNext = evalFn(next);
+        const inCurr = dCurr >= eps;
+        const inNext = dNext >= eps;
+        if (inCurr && inNext) {
+          out.push(next);
+        } else if (inCurr && !inNext) {
+          const t = dCurr / (dCurr - dNext);
+          out.push({ x: curr.x + t * (next.x - curr.x), y: curr.y + t * (next.y - curr.y) });
+        } else if (!inCurr && inNext) {
+          const t = dCurr / (dCurr - dNext);
+          out.push({ x: curr.x + t * (next.x - curr.x), y: curr.y + t * (next.y - curr.y) });
+          out.push(next);
+        }
+      }
+      return out;
+    };
+
+    // 1. Alan yönünü (Orientation) ve dışbükeyliği belirle
+    const signedAreaRaw = calcSignedArea(points);
+    const origArea = Math.abs(signedAreaRaw);
+    if (origArea < 1e-4) return null;
+    const isCCW = (signedAreaRaw > 0);
+
+    // 2. Her kenar için içe ötelenmiş doğru denklemini (A*x + B*y + C = 0, iç taraf >= 0) kur
     const lines = [];
+    const n = points.length;
     for (let i = 0; i < n; i++) {
       const p1 = points[i];
       const p2 = points[(i + 1) % n];
@@ -1308,76 +3115,557 @@ export class CadView {
       const nx = isCCW ? -uy : uy;
       const ny = isCCW ? ux : -ux;
 
-      const dist = (Array.isArray(distances) ? (distances[i] !== undefined ? distances[i] : 3.0) : (distances || 3.0));
+      const dist = (Array.isArray(distances) ? (distances[i] !== undefined ? Number(distances[i]) : 3.0) : (Number(distances) || 3.0));
+      const safeDist = Math.max(0, Number.isFinite(dist) ? dist : 0);
 
-      // Ötelenmiş doğru üzerindeki bir nokta
-      const ox = p1.x + nx * dist;
-      const oy = p1.y + ny * dist;
+      // Ötelenmiş doğru üzerindeki uç noktalar
+      const ox1 = p1.x + nx * safeDist;
+      const oy1 = p1.y + ny * safeDist;
+      const ox2 = p2.x + nx * safeDist;
+      const oy2 = p2.y + ny * safeDist;
 
-      // Doğru denklemi: Ax + By + C = 0
+      // Doğru denklemi: A*x + B*y + C = 0 (iç taraf A*x + B*y + C >= 0)
       const A = nx;
       const B = ny;
-      const C = -(nx * ox + ny * oy);
+      const C = -(nx * ox1 + ny * oy1);
 
-      lines.push({ A, B, C, dist, p1, p2, nx, ny, len });
+      lines.push({ A, B, C, dist: safeDist, p1, p2, ox1, oy1, ox2, oy2, ux, uy, nx, ny, len });
     }
 
     if (lines.length < 3) return null;
 
-    // 3. Ardışık doğruların kesişim noktalarını (yeni iç köşeleri) hesapla
-    const newPoints = [];
-    const numLines = lines.length;
-    for (let i = 0; i < numLines; i++) {
-      const L1 = lines[(i - 1 + numLines) % numLines];
-      const L2 = lines[i];
-
-      const det = L1.A * L2.B - L1.B * L2.A;
-      if (Math.abs(det) < 1e-7) {
-        newPoints.push({
-          x: (L1.p2.x + L2.p1.x) / 2,
-          y: (L1.p2.y + L2.p1.y) / 2
-        });
-      } else {
-        const ix = (L1.B * L2.C - L2.B * L1.C) / det;
-        const iy = (L2.A * L1.C - L1.A * L2.C) / det;
-        newPoints.push({ x: ix, y: iy });
+    // Poligonun dışbükey olup olmadığını kontrol et (tüm köşe dönüşleri aynı yönde mi?)
+    let isConvex = true;
+    for (let i = 0; i < lines.length; i++) {
+      const L1 = lines[i];
+      const L2 = lines[(i + 1) % lines.length];
+      const cross = L1.ux * L2.uy - L1.uy * L2.ux;
+      if (isCCW ? (cross < -1e-4) : (cross > 1e-4)) {
+        isConvex = false;
+        break;
       }
     }
 
-    // 4. Doğrulama: Yeni poligonun alanı pozitif ve orijinal alandan küçük olmalı
-    let newSignedArea = 0;
-    for (let i = 0; i < newPoints.length; i++) {
-      const a = newPoints[i];
-      const b = newPoints[(i + 1) % newPoints.length];
-      newSignedArea += (a.x * b.y - b.x * a.y);
+    const intersectOffsetLines = (L1, L2) => {
+      const det = L1.A * L2.B - L1.B * L2.A;
+      if (Math.abs(det) < 1e-6) {
+        // Paralel veya teğet ardışık kurp kenarları: ötelenmiş uç noktaların ortalamasını al (asla orijinal sınıra geri sıçrama!)
+        return {
+          x: (L1.ox2 + L2.ox1) / 2.0,
+          y: (L1.oy2 + L2.oy1) / 2.0
+        };
+      }
+      return {
+        x: (L1.B * L2.C - L2.B * L1.C) / det,
+        y: (L2.A * L1.C - L1.A * L2.C) / det
+      };
+    };
+
+    let finalPoints = [];
+
+    if (isConvex) {
+      // A. DIŞBÜKEY PARSEL / DIŞBÜKEY YOL KURPU:
+      // Yarı-düzlem kırpması matematiksel olarak %100 kesindir, kurp kırıklarında asla düğüm veya çift alan oluşturmaz.
+      let clipped = points.map(p => ({ x: p.x, y: p.y }));
+      for (let i = 0; i < lines.length; i++) {
+        clipped = clipPolyByHalfPlane(clipped, lines[i].A, lines[i].B, lines[i].C);
+        if (clipped.length < 3) break;
+      }
+      finalPoints = cleanVertices(clipped);
+    } else {
+      // B. İÇBÜKEY PARSEL / İÇBÜKEY YOL KURPU / L-PARSEL:
+      // 1) Çöken / ters dönen kısa kenarları (kurp kirişleri ve pahlar) yinelemeli olarak temizle
+      let active = lines.slice();
+      for (let iter = 0; iter < lines.length && active.length >= 3; iter++) {
+        const m = active.length;
+        const verts = [];
+        for (let i = 0; i < m; i++) {
+          verts.push(intersectOffsetLines(active[(i - 1 + m) % m], active[i]));
+        }
+
+        // Yönü ters dönen (çökmüş) kenarı tespit et
+        let worstIdx = -1;
+        let worstProj = 1e-4;
+        for (let i = 0; i < m; i++) {
+          const a = verts[i];
+          const b = verts[(i + 1) % m];
+          const proj = (b.x - a.x) * active[i].ux + (b.y - a.y) * active[i].uy;
+          if (proj < worstProj) {
+            worstProj = proj;
+            worstIdx = i;
+          }
+        }
+
+        if (worstIdx === -1) {
+          finalPoints = verts;
+          break;
+        }
+        active.splice(worstIdx, 1);
+      }
+
+      if (finalPoints.length === 0 && active.length >= 3) {
+        const m = active.length;
+        for (let i = 0; i < m; i++) {
+          finalPoints.push(intersectOffsetLines(active[(i - 1 + m) % m], active[i]));
+        }
+      }
+
+      // 2) Kalan küresel kesişim (papyon / iki alan) varsa basit alt-döngülere böl ve geçerli iç alanı seç
+      if (finalPoints.length >= 3) {
+        const loops = decomposeSimpleLoops(finalPoints);
+        let bestLoop = null;
+        let bestArea = 0;
+        for (const lp of loops) {
+          if (lp.length < 3) continue;
+          const sa = calcSignedArea(lp);
+          const area = Math.abs(sa);
+          const sameOrient = (sa > 0) === isCCW;
+          if (!sameOrient || area < 1.0 || area > origArea + 1e-2) continue;
+
+          // Alt-döngünün iç noktası orijinal parselin gerçekten içinde olmalı
+          const sample = getInteriorSamplePoint(lp, isCCW);
+          if (!pointInPolyWorld(sample.x, sample.y, points)) continue;
+
+          if (area > bestArea) {
+            bestArea = area;
+            bestLoop = lp;
+          }
+        }
+        finalPoints = bestLoop ? cleanVertices(bestLoop) : [];
+      }
     }
 
+    // 4. Doğrulama: Yeni poligonun alanı pozitif, basit ve orijinal parsel içinde olmalı
+    const newSignedArea = finalPoints.length >= 3 ? calcSignedArea(finalPoints) : 0;
     const newIsCCW = (newSignedArea > 0);
-    const newArea = Math.abs(newSignedArea) / 2.0;
-    const origArea = Math.abs(signedArea) / 2.0;
+    const newArea = Math.abs(newSignedArea);
+    const hasPositiveDist = lines.some(l => l.dist > 1e-4);
 
-    if (newArea >= origArea || (newSignedArea !== 0 && newIsCCW !== isCCW) || newArea < 1.0) {
+    if (finalPoints.length < 3 || (hasPositiveDist && newArea >= origArea) || (!hasPositiveDist && newArea > origArea + 1e-3) || (newSignedArea !== 0 && newIsCCW !== isCCW) || newArea < 1.0) {
       return {
         success: false,
         error: "Girilen çekme mesafeleri parsel boyutunu aşıyor! Parsel içine bina oturumu sığmıyor.",
         origArea,
+        originalArea: origArea,
         newArea: 0,
+        gardenArea: origArea,
         taks: 0,
+        taksRatio: 0,
         perimeter: 0,
         points: [],
         lines
       };
     }
 
+    const taksRatio = origArea > 0 ? (newArea / origArea) * 100 : 0;
+    const gardenArea = Math.max(0, origArea - newArea);
+
     return {
       success: true,
       origArea,
+      originalArea: origArea,
       newArea,
-      taks: (newArea / origArea) * 100,
-      perimeter: this.calcLength(newPoints, true),
-      points: newPoints,
+      gardenArea,
+      taks: taksRatio,
+      taksRatio,
+      perimeter: this.calcLength(finalPoints, true),
+      points: finalPoints,
       lines
     };
+  }
+
+  // TAKS Değerine Göre Yapı Yaklaşma Sınırı İçine Bina Oturumu Yerleştirme Motoru
+  // mode: 'rect' (Yola paralel dikdörtgen bina) | 'polygon' (Çekme sınırına uyumlu bina)
+  // align: 'front' (Yol cephesine / ön bahçe sınırına dayalı) | 'center' (Ortalanmış)
+  computeTaksBuilding(setbackPoints, origArea, targetTaksInput, options = {}) {
+    if (!setbackPoints || setbackPoints.length < 3 || !origArea || origArea <= 0) {
+      return { success: false, error: "Geçerli bir yapı yaklaşma sınırı bulunamadı." };
+    }
+
+    // TAKS 0.30 veya 30 (%30) şeklinde girilebilir
+    let taks = Number(targetTaksInput);
+    if (!Number.isFinite(taks) || taks <= 0) {
+      return { success: false, error: "Lütfen 0'dan büyük bir TAKS değeri girin (örn: 0.30)." };
+    }
+    if (taks > 1.0) taks = taks / 100.0;
+    if (taks > 1.0) taks = 1.0;
+
+    const mode = options.mode || 'rect';
+    const align = options.align || 'front';
+    const origPts = options.origPoints || null;
+    const edgeTypes = options.edgeTypes || null;
+
+    const setbackArea = this.calcArea(setbackPoints);
+    const targetArea = origArea * taks;
+
+    // 1. Referans yol yönü vektörünü (ux, uy) ve içeri bakan dik vektörü (vx, vy) bul
+    let refAx = 0, refAy = 0, refBx = 1, refBy = 0;
+    let foundRoad = false;
+    if (origPts && edgeTypes && origPts.length >= 3) {
+      let bestRoadLen = -1;
+      for (let i = 0; i < origPts.length; i++) {
+        if (edgeTypes[i] === 'road') {
+          const a = origPts[i];
+          const b = origPts[(i + 1) % origPts.length];
+          const l = Math.hypot(b.x - a.x, b.y - a.y);
+          if (l > bestRoadLen) {
+            bestRoadLen = l;
+            refAx = a.x; refAy = a.y; refBx = b.x; refBy = b.y;
+            foundRoad = true;
+          }
+        }
+      }
+    }
+    if (!foundRoad) {
+      let bestLen = -1;
+      for (let i = 0; i < setbackPoints.length; i++) {
+        const a = setbackPoints[i];
+        const b = setbackPoints[(i + 1) % setbackPoints.length];
+        const l = Math.hypot(b.x - a.x, b.y - a.y);
+        if (l > bestLen) {
+          bestLen = l;
+          refAx = a.x; refAy = a.y; refBx = b.x; refBy = b.y;
+        }
+      }
+    }
+
+    const rdx = refBx - refAx;
+    const rdy = refBy - refAy;
+    const rlen = Math.max(1e-6, Math.hypot(rdx, rdy));
+    const ux = rdx / rlen;
+    const uy = rdy / rlen;
+
+    // v ekseninin parselin/çekmenin içine doğru (+v) baktığından emin ol
+    let sbCx = 0, sbCy = 0;
+    for (const p of setbackPoints) { sbCx += p.x; sbCy += p.y; }
+    sbCx /= setbackPoints.length;
+    sbCy /= setbackPoints.length;
+
+    let vx = -uy, vy = ux;
+    const refMidX = (refAx + refBx) / 2;
+    const refMidY = (refAy + refBy) / 2;
+    if ((sbCx - refMidX) * vx + (sbCy - refMidY) * vy < 0) {
+      vx = -vx;
+      vy = -vy;
+    }
+
+    const toLocal = (p) => ({
+      u: (p.x - refMidX) * ux + (p.y - refMidY) * uy,
+      v: (p.x - refMidX) * vx + (p.y - refMidY) * vy
+    });
+    const toWorld = (u, v) => ({
+      x: refMidX + u * ux + v * vx,
+      y: refMidY + u * uy + v * vy
+    });
+
+    const localPoly = setbackPoints.map(toLocal);
+
+    // Yatay (v = sabit) kesitte poligon içindeki [uMin, uMax] aralıklarını bul
+    const getHorizontalIntervals = (poly, vVal) => {
+      const xs = [];
+      const m = poly.length;
+      for (let i = 0; i < m; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % m];
+        if ((a.v <= vVal && b.v > vVal) || (b.v <= vVal && a.v > vVal)) {
+          const t = (vVal - a.v) / (b.v - a.v);
+          xs.push(a.u + t * (b.u - a.u));
+        }
+      }
+      xs.sort((a, b) => a - b);
+      const intervals = [];
+      for (let i = 0; i + 1 < xs.length; i += 2) {
+        if (xs[i + 1] - xs[i] > 1e-4) {
+          intervals.push([xs[i], xs[i + 1]]);
+        }
+      }
+      return intervals;
+    };
+
+    const intersectIntervalLists = (listA, listB) => {
+      const res = [];
+      for (const [a0, a1] of listA) {
+        for (const [b0, b1] of listB) {
+          const lo = Math.max(a0, b0);
+          const hi = Math.min(a1, b1);
+          if (hi - lo > 1e-4) res.push([lo, hi]);
+        }
+      }
+      return res;
+    };
+
+    // Bir [v0, v1] şeridinde poligon içinde kesin kalan en geniş [uL, uR] aralığını bul
+    const getBandSpan = (v0, v1) => {
+      if (v1 - v0 < 1e-4) return null;
+      const eps = Math.min(1e-4, (v1 - v0) * 0.01);
+      const sampleVs = [v0 + eps, v1 - eps, (v0 + v1) / 2];
+      for (const pt of localPoly) {
+        if (pt.v > v0 + eps && pt.v < v1 - eps) {
+          sampleVs.push(pt.v);
+        }
+      }
+      // Ek ara örnekler (içbükey kıvrımlar için tam güvence)
+      for (let s = 1; s <= 4; s++) {
+        sampleVs.push(v0 + (v1 - v0) * (s / 5));
+      }
+      let cur = getHorizontalIntervals(localPoly, sampleVs[0]);
+      for (let k = 1; k < sampleVs.length && cur.length > 0; k++) {
+        cur = intersectIntervalLists(cur, getHorizontalIntervals(localPoly, sampleVs[k]));
+      }
+      if (cur.length === 0) return null;
+      let best = cur[0];
+      for (const iv of cur) {
+        if ((iv[1] - iv[0]) > (best[1] - best[0])) best = iv;
+      }
+      return best;
+    };
+
+    // Yardımcı: Sutherland-Hodgman ile yerel poligonu v <= vCut veya v >= vCut ile kırp
+    const clipLocalByV = (poly, vLimit, keepBelow) => {
+      const out = [];
+      const evalFn = (pt) => keepBelow ? (vLimit - pt.v) : (pt.v - vLimit);
+      for (let i = 0; i < poly.length; i++) {
+        const curr = poly[i];
+        const next = poly[(i + 1) % poly.length];
+        const dC = evalFn(curr);
+        const dN = evalFn(next);
+        const inC = dC >= -1e-7;
+        const inN = dN >= -1e-7;
+        if (inC && inN) out.push(next);
+        else if (inC && !inN) {
+          const t = dC / (dC - dN);
+          out.push({ u: curr.u + t * (next.u - curr.u), v: curr.v + t * (next.v - curr.v) });
+        } else if (!inC && inN) {
+          const t = dC / (dC - dN);
+          out.push({ u: curr.u + t * (next.u - curr.u), v: curr.v + t * (next.v - curr.v) });
+          out.push(next);
+        }
+      }
+      return out;
+    };
+
+    const localArea = (poly) => {
+      if (!poly || poly.length < 3) return 0;
+      let s = 0;
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i], b = poly[(i + 1) % poly.length];
+        s += a.u * b.v - b.u * a.v;
+      }
+      return Math.abs(s) / 2.0;
+    };
+
+    // Durum 1: TAKS hedefi çekme sınırının tamamından büyük veya eşitse (polygon modunda çekme sınırı tamamen doluyor)
+    if (mode === 'polygon' && targetArea >= setbackArea - 0.05) {
+      const effTaks = setbackArea / origArea;
+      return {
+        success: true,
+        points: setbackPoints.map(p => ({ x: p.x, y: p.y })),
+        area: setbackArea,
+        targetArea,
+        effectiveTaks: effTaks,
+        taksPercent: effTaks * 100,
+        perimeter: this.calcLength(setbackPoints, true),
+        width: null,
+        depth: null,
+        mode,
+        align,
+        limitedBySetback: targetArea > setbackArea + 0.1,
+        message: targetArea > setbackArea + 0.1
+          ? `TAKS hedefi (${targetArea.toFixed(1)} m²) çekme içi alandan (${setbackArea.toFixed(1)} m²) büyük; çekme sınırının tamamı yerleştirildi.`
+          : `Bina çekme sınırı içine tam oturdu (${setbackArea.toFixed(2)} m²).`
+      };
+    }
+
+    let vMin = Infinity, vMax = -Infinity;
+    for (const pt of localPoly) {
+      if (pt.v < vMin) vMin = pt.v;
+      if (pt.v > vMax) vMax = pt.v;
+    }
+
+    // MOD A: Çekme Formuna Uyumlu (Yoldan içeri doğru veya ortadan orantılı kırpılmış bina)
+    if (mode === 'polygon') {
+      let chosenLocal = null;
+      if (align === 'front') {
+        // Ön cepheye (vMin) yaslı, arka cepheden ikili arama ile tam targetArea'ya kırp
+        let lo = vMin, hi = vMax;
+        for (let iter = 0; iter < 36; iter++) {
+          const mid = (lo + hi) / 2;
+          const clipped = clipLocalByV(localPoly, mid, true);
+          const ar = localArea(clipped);
+          if (ar < targetArea) lo = mid;
+          else hi = mid;
+        }
+        chosenLocal = clipLocalByV(localPoly, (lo + hi) / 2, true);
+      } else {
+        // Ortalanmış: ağırlık merkezine göre sqrt(targetArea / setbackArea) oranında ölçekle
+        const ratio = Math.sqrt(Math.max(0.01, Math.min(1.0, targetArea / setbackArea)));
+        let cu = 0, cv = 0;
+        for (const pt of localPoly) { cu += pt.u; cv += pt.v; }
+        cu /= localPoly.length;
+        cv /= localPoly.length;
+        chosenLocal = localPoly.map(pt => ({
+          u: cu + (pt.u - cu) * ratio,
+          v: cv + (pt.v - cv) * ratio
+        }));
+      }
+
+      if (!chosenLocal || chosenLocal.length < 3) {
+        return { success: false, error: "Bina oturumu oluşturulamadı." };
+      }
+      const worldPts = chosenLocal.map(pt => toWorld(pt.u, pt.v));
+      const area = this.calcArea(worldPts);
+      const effTaks = area / origArea;
+      return {
+        success: true,
+        points: worldPts,
+        area,
+        targetArea,
+        effectiveTaks: effTaks,
+        taksPercent: effTaks * 100,
+        perimeter: this.calcLength(worldPts, true),
+        width: null,
+        depth: null,
+        mode,
+        align,
+        limitedBySetback: false,
+        message: `Çekme formuna uyumlu bina yerleştirildi: ${area.toFixed(2)} m² (TAKS: ${effTaks.toFixed(2)})`
+      };
+    }
+
+    // MOD B: Dikdörtgen Bina (Yola Paralel — Maksimum İç Dikdörtgen ve Hedef TAKS Yerleştirme)
+    const vSteps = 44;
+    const vCandidatesSet = new Set();
+    for (let i = 0; i <= vSteps; i++) {
+      vCandidatesSet.add(vMin + (vMax - vMin) * (i / vSteps));
+    }
+    for (const pt of localPoly) {
+      vCandidatesSet.add(pt.v);
+    }
+    const vList = Array.from(vCandidatesSet).sort((a, b) => a - b);
+    const vMidPoly = (vMin + vMax) / 2;
+
+    let maxRect = null; // En büyük sığan dikdörtgen
+    let bestFit = null; // targetArea'yı tam sağlayan en iyi oranlı dikdörtgen
+    let bestFitScore = -Infinity;
+
+    for (let i = 0; i < vList.length; i++) {
+      for (let j = i + 1; j < vList.length; j++) {
+        const v0 = vList[i];
+        const v1 = vList[j];
+        const depth = v1 - v0;
+        if (depth < 1.0) continue;
+
+        const span = getBandSpan(v0, v1);
+        if (!span) continue;
+        const maxW = span[1] - span[0];
+        if (maxW < 1.0) continue;
+
+        const capArea = maxW * depth;
+        if (!maxRect || capArea > maxRect.area) {
+          maxRect = { u0: span[0], u1: span[1], v0, v1, width: maxW, depth, area: capArea };
+        }
+
+        if (capArea >= targetArea - 1e-3) {
+          // Bu bant içine tam targetArea alanlı bir dikdörtgen sığar: reqW = targetArea / depth
+          const reqW = Math.min(maxW, targetArea / depth);
+          if (reqW < 1.0) continue;
+          const aspect = Math.max(reqW / depth, depth / reqW);
+          const minSide = Math.min(reqW, depth);
+
+          // Mimari kalite skoru: dengeli oran (1.0..1.8 arası ideal), geniş cephe, seçilen hizalama
+          let score = -Math.abs(aspect - 1.35) * 18 + Math.min(minSide, 12) * 2.5;
+          if (align === 'front') {
+            // Yola (vMin) en yakın olanı güçlü tercih et
+            score -= (v0 - vMin) * 8.0;
+            // Mümkünse tam cephe genişliğini kullansın (daha az girinti)
+            score -= (maxW - reqW) * 0.4;
+          } else {
+            // Merkeze en yakın olanı tercih et
+            const bandCenterV = (v0 + v1) / 2;
+            score -= Math.abs(bandCenterV - vMidPoly) * 5.0;
+          }
+
+          if (score > bestFitScore) {
+            bestFitScore = score;
+            const uCenter = (span[0] + span[1]) / 2;
+            bestFit = {
+              u0: uCenter - reqW / 2,
+              u1: uCenter + reqW / 2,
+              v0,
+              v1,
+              width: reqW,
+              depth,
+              area: reqW * depth
+            };
+          }
+        }
+      }
+    }
+
+    const chosen = bestFit || maxRect;
+    if (!chosen || chosen.area < 1.0) {
+      return { success: false, error: "Yapı yaklaşma sınırı içine dikdörtgen bina sığdırılamadı." };
+    }
+
+    const limitedByRect = !bestFit;
+    const rectWorld = [
+      toWorld(chosen.u0, chosen.v0),
+      toWorld(chosen.u1, chosen.v0),
+      toWorld(chosen.u1, chosen.v1),
+      toWorld(chosen.u0, chosen.v1)
+    ];
+
+    const area = chosen.width * chosen.depth;
+    const effTaks = area / origArea;
+
+    return {
+      success: true,
+      points: rectWorld,
+      area,
+      targetArea,
+      effectiveTaks: effTaks,
+      taksPercent: effTaks * 100,
+      perimeter: 2 * (chosen.width + chosen.depth),
+      width: chosen.width,
+      depth: chosen.depth,
+      mode,
+      align,
+      limitedBySetback: limitedByRect,
+      message: limitedByRect
+        ? `Çekme sınırı içine dikdörtgen olarak en fazla ${area.toFixed(2)} m² (${chosen.width.toFixed(2)}m × ${chosen.depth.toFixed(2)}m, TAKS: ${effTaks.toFixed(2)}) sığabildi. Tam TAKS (${targetArea.toFixed(1)} m²) için "Çekme Formuna Uyumlu" seçeneğini kullanabilirsiniz.`
+        : `Bina yerleştirildi: ${chosen.width.toFixed(2)} m × ${chosen.depth.toFixed(2)} m = ${area.toFixed(2)} m² (TAKS: ${effTaks.toFixed(2)})`
+    };
+  }
+
+  // Hesaplanan TAKS Bina Oturumunu Çizime Ayrı Tabaka Olarak Kaydet
+  commitBuildingAsEntity(buildingData, layerName = "BINA_OTURUMU") {
+    if (!buildingData || !buildingData.points || buildingData.points.length < 3) return null;
+
+    let layerIdx = this.layers.indexOf(layerName);
+    if (layerIdx === -1) {
+      layerIdx = this.addNewLayer(layerName, "#2563eb");
+    }
+
+    const newEntity = {
+      kind: "Polygon",
+      layer: layerIdx,
+      points: buildingData.points.map(p => ({ x: p.x, y: p.y })),
+      text: `BİNA ${buildingData.area.toFixed(1)} m²`,
+      meta: {
+        isBuilding: true,
+        area: buildingData.area,
+        effectiveTaks: buildingData.effectiveTaks,
+        width: buildingData.width,
+        depth: buildingData.depth,
+        createdDate: new Date().toISOString()
+      }
+    };
+
+    this.entities.push(newEntity);
+    this.rebuildSpatialIndex();
+    this.requestRender();
+
+    return newEntity;
   }
 
   // İmar Çekme Önizlemesini Ayarla / Güncelle
@@ -1389,7 +3677,50 @@ export class CadView {
   // İmar Çekme Önizlemesini Temizle
   clearSetbackPreview() {
     this.setbackPreview = null;
+    this.setbackHoveredEdge = -1;
     this.requestRender();
+  }
+
+  // İmar Çekme Modunda Harita Üzerinde Kenar Vurgusunu Güncelle
+  setSetbackHoveredEdge(edgeIdx) {
+    const next = (typeof edgeIdx === 'number') ? edgeIdx : -1;
+    if (this.setbackHoveredEdge !== next) {
+      this.setbackHoveredEdge = next;
+      this.requestRender();
+    }
+  }
+
+  // Ekran Koordinatına (px, py) En Yakın Parsel Kenarını Bul (İmar Çekme Seçimi)
+  findSetbackEdgeAt(px, py) {
+    if (!this.setbackPreview) return -1;
+    const origPts = this.setbackPreview.origPoints || this.setbackPreview.originalPoints;
+    if (!origPts || origPts.length < 3) return -1;
+
+    let bestIdx = -1;
+    let bestDist = 20; // Piksel yakalama toleransı
+
+    for (let i = 0; i < origPts.length; i++) {
+      const a = origPts[i];
+      const b = origPts[(i + 1) % origPts.length];
+      const ax = this.sx(a.x, a.y);
+      const ay = this.sy(a.x, a.y);
+      const bx = this.sx(b.x, b.y);
+      const by = this.sy(b.x, b.y);
+
+      // Kenar orta rozetine tıklamayı da kolaylaştır
+      const mx = (ax + bx) / 2;
+      const my = (ay + by) / 2;
+      if (Math.abs(px - mx) <= 52 && Math.abs(py - my) <= 14) {
+        return i;
+      }
+
+      const d = this.segmentDistance(px, py, ax, ay, bx, by);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
   }
 
   // Hesaplanan Yapı Oturum Alanını Çizime Yeni Bir Tabaka Olarak Kaydet
@@ -1416,7 +3747,7 @@ export class CadView {
     };
 
     this.entities.push(newEntity);
-    this.rebuildSpatialGrid();
+    this.rebuildSpatialIndex();
     this.requestRender();
 
     return newEntity;
@@ -1435,6 +3766,36 @@ export class CadView {
 
   screenDistanceToEntity(x, y, e) {
     if (!e.points || e.points.length === 0) return Infinity;
+    if (e.kind === "Circle" && e.radius > 0) {
+      const p = e.points[0];
+      const cx = this.sx(p.x, p.y);
+      const cy = this.sy(p.x, p.y);
+      const rPx = e.radius * this.bs() * this.zoom;
+      return Math.abs(Math.hypot(x - cx, y - cy) - rPx);
+    }
+    if (e.kind === "Arc" && e.radius > 0) {
+      const p = e.points[0];
+      const cx = this.sx(p.x, p.y);
+      const cy = this.sy(p.x, p.y);
+      const rPx = e.radius * this.bs() * this.zoom;
+      const dx = x - cx;
+      const dy = -(y - cy); // world Y is up
+      const twoPi = Math.PI * 2;
+      let sweep = ((e.endAngle - e.startAngle) % twoPi + twoPi) % twoPi;
+      if (sweep < 1e-6) sweep = twoPi;
+      const ptAng = Math.atan2(dy, dx);
+      const rel = ((ptAng - e.startAngle) % twoPi + twoPi) % twoPi;
+      if (rel <= sweep) {
+        return Math.abs(Math.hypot(dx, dy) - rPx);
+      }
+      const ep = this.getEntityEndpoints(e);
+      if (ep && ep.start && ep.end) {
+        const ds = Math.hypot(this.sx(ep.start.x, ep.start.y) - x, this.sy(ep.start.x, ep.start.y) - y);
+        const de = Math.hypot(this.sx(ep.end.x, ep.end.y) - x, this.sy(ep.end.x, ep.end.y) - y);
+        return Math.min(ds, de);
+      }
+      return Math.abs(Math.hypot(dx, dy) - rPx);
+    }
     if (e.points.length < 2) {
       return Math.hypot(this.sx(e.points[0].x, e.points[0].y) - x, this.sy(e.points[0].x, e.points[0].y) - y);
     }
@@ -1442,14 +3803,326 @@ export class CadView {
     for (let i = 0; i < e.points.length - 1; i++) {
       const a = e.points[i];
       const b = e.points[i + 1];
-      best = Math.min(best, this.segmentDistance(x, y, this.sx(a.x, a.y), this.sy(a.x, a.y), this.sx(b.x, b.y), this.sy(b.y)));
+      best = Math.min(best, this.segmentDistance(x, y, this.sx(a.x, a.y), this.sy(a.x, a.y), this.sx(b.x, b.y), this.sy(b.x, b.y)));
     }
     if (e.kind === "Polygon") {
       const a = e.points[e.points.length - 1];
       const b = e.points[0];
-      best = Math.min(best, this.segmentDistance(x, y, this.sx(a.x, a.y), this.sy(a.x, a.y), this.sx(b.x, b.y), this.sy(b.y)));
+      best = Math.min(best, this.segmentDistance(x, y, this.sx(a.x, a.y), this.sy(a.x, a.y), this.sx(b.x, b.y), this.sy(b.x, b.y)));
     }
     return best;
+  }
+
+  // Harita mühendisliği semt açısı (0-400 gon, Kuzey/+X ekseninden saat yönünde)
+  calcAzimuthGon(a, b) {
+    if (!a || !b) return 0;
+    const dY = b.x - a.x; // Sağa (Easting)
+    const dX = b.y - a.y; // Yukarı (Northing)
+    let rad = Math.atan2(dY, dX);
+    if (rad < 0) rad += Math.PI * 2;
+    return (rad * 200) / Math.PI;
+  }
+
+  // Açık çizgi / kırık hat / yay için başlangıç-bitiş, uzunluk ve semt bilgisi
+  getEntityEndpoints(e) {
+    if (!e || !e.points || e.points.length === 0) return null;
+    if (e.kind === "Arc" && e.radius > 0) {
+      const c = e.points[0];
+      const twoPi = Math.PI * 2;
+      let sweep = ((e.endAngle - e.startAngle) % twoPi + twoPi) % twoPi;
+      if (sweep < 1e-6) sweep = twoPi;
+      const start = {
+        x: c.x + e.radius * Math.cos(e.startAngle),
+        y: c.y + e.radius * Math.sin(e.startAngle),
+        z: c.z || 0
+      };
+      const end = {
+        x: c.x + e.radius * Math.cos(e.endAngle),
+        y: c.y + e.radius * Math.sin(e.endAngle),
+        z: c.z || 0
+      };
+      return {
+        isOpenLine: true,
+        start,
+        end,
+        length: e.radius * sweep,
+        azimuthGon: this.calcAzimuthGon(start, end),
+        sweep
+      };
+    }
+    if (e.kind !== "Polygon" && e.points.length >= 2) {
+      const start = e.points[0];
+      const end = e.points[e.points.length - 1];
+      return {
+        isOpenLine: true,
+        start,
+        end,
+        length: this.calcLength(e.points, false),
+        azimuthGon: this.calcAzimuthGon(start, end)
+      };
+    }
+    return null;
+  }
+
+  // Mevcut üretilen / kayıtlı noktalardan sonraki sıradaki numarayı bul
+  getNextGeneratedPointNumber(prefix = "N") {
+    const cleanPrefix = (prefix || "N").trim();
+    const esc = cleanPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`^${esc}(\\d+)$`, 'i');
+    let maxNum = 0;
+
+    if (this.savedPoints && this.savedPoints.length > 0) {
+      maxNum = Math.max(maxNum, this.savedPoints.length);
+      for (const sp of this.savedPoints) {
+        if (sp && sp.name) {
+          const m = String(sp.name).trim().match(re);
+          if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+        }
+      }
+    }
+    for (const ent of this.entities) {
+      if (ent.kind === "Point" && ent.text) {
+        const m = String(ent.text).trim().match(re);
+        if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+      }
+    }
+    return maxNum + 1;
+  }
+
+  // Seçili çizgi (Line / Polyline / Arc) veya kapalı alandan (Polygon) üretilecek ham noktaları hesapla
+  computeGeneratedPointsForEntity(e, options = {}) {
+    if (!e || !e.points || e.points.length === 0) return [];
+    const mode = options.mode || "vertices"; // "vertices" | "interval" | "count"
+    const interval = Math.max(0.01, parseFloat(options.interval) || 10);
+    const segmentCount = Math.max(1, Math.min(2000, parseInt(options.count, 10) || 4));
+    const MAX_PTS = 2000;
+
+    const dedupePush = (arr, pt, tol = 0.001) => {
+      if (arr.length >= MAX_PTS) return;
+      if (arr.length > 0) {
+        const prev = arr[arr.length - 1];
+        if (Math.hypot(prev.x - pt.x, prev.y - pt.y) < tol) return;
+      }
+      arr.push({ x: pt.x, y: pt.y, z: Number.isFinite(pt.z) ? pt.z : 0 });
+    };
+
+    const rawPts = [];
+
+    if (e.kind === "Arc" && e.radius > 0) {
+      const c = e.points[0];
+      const twoPi = Math.PI * 2;
+      let sweep = ((e.endAngle - e.startAngle) % twoPi + twoPi) % twoPi;
+      if (sweep < 1e-6) sweep = twoPi;
+      const totalLen = e.radius * sweep;
+      const arcPt = (t) => {
+        const ang = e.startAngle + t * sweep;
+        return {
+          x: c.x + e.radius * Math.cos(ang),
+          y: c.y + e.radius * Math.sin(ang),
+          z: Number.isFinite(c.z) ? c.z : 0
+        };
+      };
+
+      if (mode === "vertices") {
+        dedupePush(rawPts, arcPt(0));
+        dedupePush(rawPts, arcPt(0.5));
+        dedupePush(rawPts, arcPt(1));
+      } else if (mode === "interval") {
+        const steps = Math.max(1, Math.min(MAX_PTS - 1, Math.ceil(totalLen / interval)));
+        for (let i = 0; i <= steps; i++) {
+          dedupePush(rawPts, arcPt(i / steps));
+        }
+      } else if (mode === "count") {
+        for (let i = 0; i <= segmentCount; i++) {
+          dedupePush(rawPts, arcPt(i / segmentCount));
+        }
+      }
+      return rawPts;
+    }
+
+    const isPolygon = (e.kind === "Polygon");
+    let verts = e.points.slice();
+    if (isPolygon && verts.length > 2 &&
+        Math.hypot(verts[0].x - verts[verts.length - 1].x, verts[0].y - verts[verts.length - 1].y) < 0.001) {
+      verts = verts.slice(0, verts.length - 1);
+    }
+
+    if (verts.length < 2) return [];
+
+    if (mode === "vertices") {
+      for (const p of verts) {
+        dedupePush(rawPts, p);
+      }
+      return rawPts;
+    }
+
+    // Segment listesi oluştur (Poligon için son köşeden ilk köşeye kapama kenarı dahil)
+    const segs = [];
+    let totalLen = 0;
+    const segTotal = isPolygon ? verts.length : verts.length - 1;
+    for (let i = 0; i < segTotal; i++) {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len > 1e-6) {
+        segs.push({ a, b, len });
+        totalLen += len;
+      }
+    }
+    if (segs.length === 0 || totalLen < 1e-6) {
+      for (const p of verts) dedupePush(rawPts, p);
+      return rawPts;
+    }
+
+    if (mode === "interval") {
+      // Her kenar üzerinde köşe noktalarını koruyarak belirli aralıklarla ara nokta üret
+      for (let s = 0; s < segs.length; s++) {
+        const { a, b, len } = segs[s];
+        dedupePush(rawPts, a);
+        const az = Number.isFinite(a.z) ? a.z : 0;
+        const bz = Number.isFinite(b.z) ? b.z : 0;
+        let dist = interval;
+        while (dist < len - 0.005 && rawPts.length < MAX_PTS) {
+          const t = dist / len;
+          dedupePush(rawPts, {
+            x: a.x + (b.x - a.x) * t,
+            y: a.y + (b.y - a.y) * t,
+            z: az + (bz - az) * t
+          });
+          dist += interval;
+        }
+        if (!isPolygon && s === segs.length - 1) {
+          dedupePush(rawPts, b);
+        }
+      }
+    } else if (mode === "count") {
+      // Toplam hat / çevre uzunluğunu eşit N parçaya böl
+      const stepLen = totalLen / segmentCount;
+      const sampleAtDist = (targetD) => {
+        let acc = 0;
+        for (let s = 0; s < segs.length; s++) {
+          const { a, b, len } = segs[s];
+          if (targetD <= acc + len + 1e-6 || s === segs.length - 1) {
+            const t = Math.max(0, Math.min(1, (targetD - acc) / len));
+            const az = Number.isFinite(a.z) ? a.z : 0;
+            const bz = Number.isFinite(b.z) ? b.z : 0;
+            return {
+              x: a.x + (b.x - a.x) * t,
+              y: a.y + (b.y - a.y) * t,
+              z: az + (bz - az) * t
+            };
+          }
+          acc += len;
+        }
+        return segs[segs.length - 1].b;
+      };
+      const maxIdx = isPolygon ? segmentCount - 1 : segmentCount;
+      for (let i = 0; i <= maxIdx; i++) {
+        dedupePush(rawPts, sampleAtDist(i * stepLen));
+      }
+    }
+
+    // Kapalı alanda son nokta ilk noktayla çakışıyorsa tekilleştir
+    if (isPolygon && rawPts.length > 2 &&
+        Math.hypot(rawPts[0].x - rawPts[rawPts.length - 1].x, rawPts[0].y - rawPts[rawPts.length - 1].y) < 0.001) {
+      rawPts.pop();
+    }
+
+    return rawPts;
+  }
+
+  // Seçili çizgi veya kapalı alandan otomatik nokta üret (Çizim tabakasına + Nokta Listesine)
+  generatePointsFromSelected(options = {}) {
+    const e = options.entity || this.selected;
+    if (!e || !e.points || e.points.length === 0) {
+      return { success: false, error: "Lütfen önce bir çizgi veya kapalı alan seçin." };
+    }
+    const supported = (e.kind === "Polygon" || e.kind === "Line" || e.kind === "Polyline" || e.kind === "Arc");
+    if (!supported) {
+      return { success: false, error: "Otomatik nokta üretimi yalnızca Çizgi, Kırık Hat, Yay veya Kapalı Alan objelerinde desteklenir." };
+    }
+
+    const rawPts = this.computeGeneratedPointsForEntity(e, options);
+    if (!rawPts || rawPts.length === 0) {
+      return { success: false, error: "Seçili geometriden nokta üretilemedi." };
+    }
+
+    const prefix = (options.prefix !== undefined && String(options.prefix).trim() !== "") ? String(options.prefix).trim() : "N";
+    let nextNo = Number.isFinite(parseInt(options.startNo, 10)) && parseInt(options.startNo, 10) >= 1
+      ? parseInt(options.startNo, 10)
+      : this.getNextGeneratedPointNumber(prefix);
+    const layerName = (options.layerName && String(options.layerName).trim()) ? String(options.layerName).trim() : "URETILEN_NOKTALAR";
+    const addToDrawing = options.addToDrawing !== false;
+    const addToSavedList = options.addToSavedList !== false;
+
+    let layerIdx = -1;
+    if (addToDrawing) {
+      layerIdx = this.layers.indexOf(layerName);
+      if (layerIdx === -1) {
+        layerIdx = this.addNewLayer(layerName, "#0284c7");
+      }
+      // Hedef tabaka ve balastro görünür olsun
+      this.hidden.delete(layerIdx);
+      this.hiddenBalastroLayers.delete(layerIdx);
+      this.hiddenPointNameLayers.delete(layerIdx);
+      this.showBalastro = true;
+      this.showPointNames = true;
+    }
+
+    const generated = [];
+    let addedSaved = 0;
+    let addedDrawing = 0;
+
+    for (const pt of rawPts) {
+      const name = `${prefix}${nextNo}`;
+      nextNo++;
+      generated.push({ name, x: pt.x, y: pt.y, z: pt.z || 0 });
+
+      if (addToDrawing && layerIdx >= 0) {
+        // Aynı tabakada aynı koordinatta nokta varsa tekrar ekleme
+        const existsInLayer = this.entities.some(ent =>
+          ent.kind === "Point" &&
+          ent.layer === layerIdx &&
+          ent.points && ent.points[0] &&
+          Math.hypot(ent.points[0].x - pt.x, ent.points[0].y - pt.y) < 0.001
+        );
+        if (!existsInLayer) {
+          this.entities.push({
+            kind: "Point",
+            layer: layerIdx,
+            points: [{ x: pt.x, y: pt.y, z: pt.z || 0 }],
+            text: name,
+            meta: { autoGenerated: true, sourceKind: e.kind }
+          });
+          addedDrawing++;
+        }
+      }
+
+      if (addToSavedList) {
+        const existsInSaved = this.savedPoints.some(sp => Math.hypot(sp.x - pt.x, sp.y - pt.y) < 0.001);
+        if (!existsInSaved) {
+          this.savedPoints.push({ x: pt.x, y: pt.y, z: pt.z || 0, name });
+          addedSaved++;
+        }
+      }
+    }
+
+    if (addedDrawing > 0) {
+      this.rebuildSpatialIndex();
+    }
+    this.requestRender();
+    if (addedSaved > 0) this.notifySavedPointsChanged();
+
+    return {
+      success: true,
+      entityKind: e.kind,
+      count: generated.length,
+      addedDrawing,
+      addedSaved,
+      points: generated,
+      layerIndex: layerIdx,
+      layerName
+    };
   }
 
   pointInPolygon(px, py, pts) {
@@ -1601,37 +4274,88 @@ export class CadView {
     return this.theme;
   }
 
-  color(layer) {
-    const c = (this.layerColors && this.layerColors[layer] !== undefined && this.layerColors[layer] !== null)
-      ? this.layerColors[layer]
-      : (this.layerColors ? this.layerColors[layer - 1] : null);
-    let col = c || this.palette[Math.abs(layer) % this.palette.length];
+  // Tabaka kalem kalınlığı (mm -> ekran piksel kalınlığı) + genel kalınlık çarpanı + obje özel kalınlığı
+  lineWidthForLayer(layer, defaultWidth = 1.4, entity = null) {
+    const scale = Number.isFinite(this.lineWidthScale) ? Math.max(0.25, Math.min(5.0, this.lineWidthScale)) : 1.0;
+    if (entity && Number.isFinite(entity.lineWidth) && entity.lineWidth > 0) {
+      return Math.max(0.4, Math.min(14.0, entity.lineWidth * scale));
+    }
+    const mm = (this.layerWidths && this.layerWidths[layer]) ? this.layerWidths[layer] : 0;
+    let base = defaultWidth;
+    if (mm > 0.01) {
+      // 0.15 mm -> ~0.85px, 0.25 mm -> ~1.35px, 0.50 mm -> ~2.4px, 1.0 mm -> ~4.2px, 1.5 mm -> ~5.8px
+      base = Math.max(0.55, Math.min(8.0, 0.35 + mm * 3.8));
+    }
+    return Math.max(0.4, Math.min(14.0, base * scale));
+  }
 
-    // CAD/AutoCAD Color 7 / Dinamik Kontrast Motoru:
-    // Koyu ekranda (#15181e) veya uyduda siyah/koyu kalemler görünmez -> CAD Beyazı (#f0f6fc) ve Parlak Mavi (#58a6ff)
-    // Beyaz ekranda (#fbfcfd) beyaz çizgiler görünmez -> Koyu füme kalem (#161b22)
-    if (col && typeof col === "string") {
-      const m = col.match(/rgb\((\d+),\s*(\d+),\s*(\d+)\)/);
-      if (m) {
-        const r = parseInt(m[1]), g = parseInt(m[2]), b = parseInt(m[3]);
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        if (this.theme === "light" && !this.satelliteEnabled) {
-          if (lum > 225) return "#161b22";
-        } else {
-          if (lum < 32) {
-            if (b > 180 && r < 50 && g < 50) {
-              return "#58a6ff";
-            }
-            return "#f0f6fc";
-          }
-        }
-      } else if (col === "#000000" || col === "#000") {
-        return (this.theme === "light" && !this.satelliteEnabled) ? "#161b22" : "#f0f6fc";
-      } else if (col === "#ffffff" || col === "#fff") {
-        return (this.theme === "light" && !this.satelliteEnabled) ? "#161b22" : "#ffffff";
+  setLineWidthScale(scale) {
+    const val = parseFloat(scale);
+    if (!Number.isFinite(val)) return this.lineWidthScale;
+    this.lineWidthScale = Math.max(0.3, Math.min(4.0, val));
+    this.requestRender();
+    return this.lineWidthScale;
+  }
+
+  cycleLineWidthScale() {
+    const steps = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
+    let next = steps[0];
+    for (let i = 0; i < steps.length; i++) {
+      if (this.lineWidthScale < steps[i] - 0.05) {
+        next = steps[i];
+        break;
       }
     }
-    return col;
+    this.lineWidthScale = next;
+    this.requestRender();
+    return this.lineWidthScale;
+  }
+
+  getLayerLineWidth(layerIdx) {
+    if (!this.layerWidths || !Number.isFinite(this.layerWidths[layerIdx])) return 0;
+    return this.layerWidths[layerIdx];
+  }
+
+  setLayerLineWidth(layerIdx, mm) {
+    const idx = parseInt(layerIdx, 10);
+    if (!Number.isInteger(idx) || idx < 0) return false;
+    if (!this.layerWidths) this.layerWidths = [];
+    const val = parseFloat(mm);
+    this.layerWidths[idx] = (Number.isFinite(val) && val > 0) ? Math.min(5.0, val) : 0;
+    this.requestRender();
+    return true;
+  }
+
+  setEntityLineWidth(widthPx, entitiesList = null) {
+    const targets = Array.isArray(entitiesList) && entitiesList.length > 0
+      ? entitiesList.filter(Boolean)
+      : (this.selected ? [this.selected] : []);
+    if (targets.length === 0) return 0;
+    const val = parseFloat(widthPx);
+    for (let i = 0; i < targets.length; i++) {
+      if (Number.isFinite(val) && val > 0) {
+        targets[i].lineWidth = Math.max(0.4, Math.min(12.0, val));
+      } else {
+        delete targets[i].lineWidth;
+      }
+    }
+    if (this.selected) this.emitSelectionInfo(this.selected);
+    this.requestRender();
+    return targets.length;
+  }
+
+  // Geometri çizgi stili (kesikli / noktalı / düz)
+  dashForEntity(e) {
+    if (!e || !e.lineType || !this.lineTypes || !this.lineTypes[e.lineType]) return null;
+    return this.lineTypes[e.lineType].dash || null;
+  }
+
+  color(layer) {
+    // Çizimdeki gerçek tabaka rengini birebir yansıt (beyaza/siyaha zorla çevirme yok)
+    if (this.layerColors && this.layerColors[layer] !== undefined && this.layerColors[layer] !== null && this.layerColors[layer] !== "") {
+      return this.layerColors[layer];
+    }
+    return this.palette[Math.abs(layer) % this.palette.length];
   }
 
   navUpdate(force = false) {
@@ -1782,29 +4506,44 @@ export class CadView {
   }
 
   focusOnProjection() {
-    this.focusOnTurkey(false);
+    this.focusOnTurkey(false, true);
   }
 
   // Türkiye Haritasına ve Coğrafi Sınırlarına Odaklanma (Açılış Standardı)
-  focusOnTurkey(animate = false) {
-    this.projection = 'ITRF33';
+  focusOnTurkey(animate = false, preserveProjection = false) {
+    if (!preserveProjection || !this.projection || this.projection === 'NONE') {
+      this.projection = 'ITRF33';
+    }
     this.satelliteEnabled = true;
-    this.satelliteProvider = 'google-hybrid';
+    if (!this.satelliteProvider) {
+      this.satelliteProvider = 'google-hybrid';
+    }
     this.ensureProjDefs();
 
-    // Tüm Türkiye Coğrafi Bounding Box (16:9 Ekran Oranına Tam Uyumlu Merkez Meridyen 33):
-    // Merkez: Boylam 35.2° E, Enlem 39.0° N -> Easting: ~680,000 m, Northing: ~4,320,000 m
-    // Batı-Doğu Açıklığı: 1,700,000 m (Edirne'den Iğdır'a)
-    // Güney-Kuzey Açıklığı: 960,000 m (Hatay'dan Sinop'a)
-    const cx = 680000;
-    const cy = 4320000;
-    const halfW = 850000;
-    const halfH = 480000;
+    if (preserveProjection && this.projection !== 'ITRF33') {
+      const sw = this.fromWgs84(25.6, 35.8);
+      const ne = this.fromWgs84(44.8, 42.1);
+      if (sw && ne) {
+        this.minX = Math.min(sw.x, ne.x);
+        this.maxX = Math.max(sw.x, ne.x);
+        this.minY = Math.min(sw.y, ne.y);
+        this.maxY = Math.max(sw.y, ne.y);
+      }
+    } else {
+      // Tüm Türkiye Coğrafi Bounding Box (16:9 Ekran Oranına Tam Uyumlu Merkez Meridyen 33):
+      // Merkez: Boylam 35.2° E, Enlem 39.0° N -> Easting: ~680,000 m, Northing: ~4,320,000 m
+      // Batı-Doğu Açıklığı: 1,700,000 m (Edirne'den Iğdır'a)
+      // Güney-Kuzey Açıklığı: 960,000 m (Hatay'dan Sinop'a)
+      const cx = 680000;
+      const cy = 4320000;
+      const halfW = 850000;
+      const halfH = 480000;
 
-    this.minX = cx - halfW; // -170,000
-    this.maxX = cx + halfW; // 1,530,000
-    this.minY = cy - halfH; // 3,840,000
-    this.maxY = cy + halfH; // 4,800,000
+      this.minX = cx - halfW; // -170,000
+      this.maxX = cx + halfW; // 1,530,000
+      this.minY = cy - halfH; // 3,840,000
+      this.maxY = cy + halfH; // 4,800,000
+    }
 
     this.zoomWindow = false;
     this.zoomWindowStart = null;
@@ -1853,6 +4592,9 @@ export class CadView {
       window.proj4.defs('EPSG:7934', '+proj=tmerc +lat_0=0 +lon_0=30 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs');
       window.proj4.defs('EPSG:7936', '+proj=tmerc +lat_0=0 +lon_0=36 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs');
       window.proj4.defs('EPSG:7933', '+proj=tmerc +lat_0=0 +lon_0=27 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs');
+      window.proj4.defs('ITRF39', '+proj=tmerc +lat_0=0 +lon_0=39 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs');
+      window.proj4.defs('ITRF42', '+proj=tmerc +lat_0=0 +lon_0=42 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs');
+      window.proj4.defs('ITRF45', '+proj=tmerc +lat_0=0 +lon_0=45 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs');
 
       // ED50 / TM (Hayford 1924 / International ellipsoid)
       window.proj4.defs('ED50_TM33', '+proj=tmerc +lat_0=0 +lon_0=33 +k=1 +x_0=500000 +y_0=0 +ellps=intl +towgs84=-87,-98,-121 +units=m +no_defs');
@@ -1872,6 +4614,9 @@ export class CadView {
       case 'ITRF30': return 'EPSG:7934';
       case 'ITRF36': return 'EPSG:7936';
       case 'ITRF27': return 'EPSG:7933';
+      case 'ITRF39': return 'ITRF39';
+      case 'ITRF42': return 'ITRF42';
+      case 'ITRF45': return 'ITRF45';
       case 'ED50_TM33': return 'ED50_TM33';
       case 'ED50_TM30': return 'ED50_TM30';
       case 'ED50_TM36': return 'ED50_TM36';
@@ -2158,6 +4903,13 @@ export class CadView {
     const polygons = this.entities.filter(e => e.kind === "Polygon" && e.points && e.points.length >= 3);
     const points = this.entities.filter(e => (e.kind === "Point" || (e.points && e.points.length === 1)));
 
+    const escapeXml = (str) => String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+
     let kml = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2">\n  <Document>\n    <name>EsoCAD_Proje_KML</name>\n`;
     kml += `    <Style id="polyStyle"><LineStyle><color>ff00ffff</color><width>2</width></LineStyle><PolyStyle><color>4d00ffff</color></PolyStyle></Style>\n`;
     kml += `    <Folder><name>Parseller (Alanlar)</name>\n`;
@@ -2172,7 +4924,7 @@ export class CadView {
       const firstWgs = this.toWgs84(poly.points[0].x, poly.points[0].y);
       if (firstWgs) coords += `${firstWgs.lon.toFixed(7)},${firstWgs.lat.toFixed(7)},0`;
 
-      const pName = poly.text || `Parsel ${i + 1}`;
+      const pName = escapeXml(poly.text || `Parsel ${i + 1}`);
       kml += `      <Placemark><name>${pName}</name><styleUrl>#polyStyle</styleUrl><Polygon><outerBoundaryIs><LinearRing><coordinates>${coords}</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>\n`;
     }
 
@@ -2181,7 +4933,7 @@ export class CadView {
       const p = pt.points[0];
       const wgs = this.toWgs84(p.x, p.y);
       if (wgs) {
-        const pName = pt.text || `Nokta`;
+        const pName = escapeXml(pt.text || `Nokta`);
         kml += `      <Placemark><name>${pName}</name><Point><coordinates>${wgs.lon.toFixed(7)},${wgs.lat.toFixed(7)},0</coordinates></Point></Placemark>\n`;
       }
     }
@@ -2259,9 +5011,9 @@ export class CadView {
     const cm = zones.reduce((prev, curr) => Math.abs(curr - avgLon) < Math.abs(prev - avgLon) ? curr : prev);
     const targetProjCode = `ITRF${cm}`;
 
-    // Eğer projeksiyon seçilmemişse veya mevcut projeksiyon yoksa, tespit edilen dilime ayarla
-    if (this.projection === "NONE") {
-      this.setProjection(targetProjCode);
+    // Eğer projeksiyon seçilmemişse (veya odaklanma istendiyse ve çizim boşsa) parselin gerçek 3° dilimine geç
+    if (this.projection === "NONE" || (focus && this.entities.length === 0)) {
+      this.projection = targetProjCode;
       if (!this.satelliteEnabled) {
         this.satelliteEnabled = true;
       }
@@ -2302,14 +5054,15 @@ export class CadView {
       return { success: false, error: "Koordinat dönüşümü başarısız oldu" };
     }
 
-    // TKGM Tabakası Bul veya Oluştur (CAD Turuncu tema)
+    // TKGM Tabakası Bul veya Oluştur (Ekranda kolay seçilebilir canlı kırmızı)
     let tkgmLayerIdx = this.layers.findIndex(l => l && l.toUpperCase().includes("TKGM"));
     if (tkgmLayerIdx < 0) {
       tkgmLayerIdx = this.layers.length;
       this.layers.push("TKGM_PARSEL");
-      this.layerColors.push("#ea580c"); // CAD Turuncu
-    } else {
-      this.layerColors[tkgmLayerIdx] = "#ea580c";
+      this.layerColors.push("#ef4444"); // Canlı Kırmızı
+      if (this.layerWidths) this.layerWidths[tkgmLayerIdx] = 0.45;
+    } else if (!this.layerColors[tkgmLayerIdx] || this.layerColors[tkgmLayerIdx] === "#ea580c") {
+      this.layerColors[tkgmLayerIdx] = "#ef4444";
     }
 
     // Tabakayı görünür yap
@@ -2324,9 +5077,9 @@ export class CadView {
     // Eğer daha önce bu parsel eklenmişse eskilerini temizle
     this.removeTkgmParcel(parcelId);
 
-    // Parsel çevreleme boyutuna göre dinamik metin yüksekliği
-    const parcelSpan = Math.max(maxX - minX, maxY - minY);
-    const dynamicTextHeight = Math.max(2.5, Math.min(25.0, parcelSpan * 0.08));
+    // Parsel içinde taşmadan oturacak görsel merkez ve kullanılabilir en/boy (m) hesabı
+    const labelFit = this.computeParcelLabelBox(cadPoints);
+    const dynamicTextHeight = Math.max(0.8, Math.min(18.0, Math.min(labelFit.innerW * 0.16, labelFit.innerH * 0.28)));
 
     // 1. Parsel Poligonu
     const polygonEntity = {
@@ -2352,25 +5105,43 @@ export class CadView {
       });
     }
 
-    // 3. Merkez Yazı (Text) - Asla NaN olmaması için textHeight garanti edilir
-    const cx = sumX / cadPoints.length;
-    const cy = sumY / cadPoints.length;
+    // 3. Merkez Yazı (Text) - Parsel içine oranlı sığar, asla dışarı taşmaz
+    const cx = labelFit.cx;
+    const cy = labelFit.cy;
+    const compactLabel = subTitle ? `${adaNo}/${parselNo}\n${subTitle}` : `${adaNo}/${parselNo}`;
     this.entities.push({
       kind: "Text",
       layer: tkgmLayerIdx,
       points: [{ x: cx, y: cy }],
-      text: `${labelTitle}\n${subTitle}`,
+      text: compactLabel,
       textHeight: dynamicTextHeight,
+      fitBoxW: labelFit.innerW * 0.80,
+      fitBoxH: labelFit.innerH * 0.72,
+      isTkgmParcelLabel: true,
       rotation: 0,
       align: 1, // center
       tkgmId: parcelId
     });
 
+    // Odaklanma kapalıysa mevcut kamera merkezini ve ölçeğini sıfır kayma ile koru
+    const prevCenter = !focus ? this.worldAt(this.width / 2.0, this.height / 2.0) : null;
+    const prevPxPerMeter = !focus ? (this.bs() * this.zoom) : null;
+
     // Spatial Grid ve Meta İndeksini Yeniden Oluştur
     this.rebuildSpatialIndex();
 
+    if (!focus && prevCenter && prevPxPerMeter > 0) {
+      const newBs = Math.max(1e-9, this.bs());
+      const newCx = (this.minX + this.maxX) / 2.0;
+      const newCy = (this.minY + this.maxY) / 2.0;
+      this.zoom = Math.max(0.05, Math.min(this.maxZoom, prevPxPerMeter / newBs));
+      this.ox = -((prevCenter.x - newCx) * prevPxPerMeter);
+      this.oy = ((prevCenter.y - newCy) * prevPxPerMeter);
+    }
+
     // Seçili obje olarak işaretle
     this.selected = polygonEntity;
+    this.emitSelectionInfo(polygonEntity);
 
     if (focus) {
       // Parselin üzerine odaklan ve Radar Reticle Beacon'ı başlat
@@ -2382,6 +5153,15 @@ export class CadView {
         label: `${labelTitle}`,
         startTime: performance.now(),
         duration: 4000
+      };
+    } else {
+      // Kamera kaymadan sadece parsel üzerinde kısa vurgu radarı göster
+      this.activeBeacon = {
+        x: cx,
+        y: cy,
+        label: `${labelTitle}`,
+        startTime: performance.now(),
+        duration: 2200
       };
     }
 
@@ -2402,6 +5182,115 @@ export class CadView {
   }
 
   // Haritadan belirli bir TKGM parselini silme
+  // Poligonun görsel iç merkezini ve o noktadaki yatay/dikey iç genişliğini hesapla (taşmayan etiket için)
+  computeParcelLabelBox(pts) {
+    if (!pts || pts.length < 3) {
+      const p = (pts && pts[0]) || { x: 0, y: 0 };
+      return { cx: p.x, cy: p.y, innerW: 10, innerH: 10 };
+    }
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    let a2 = 0, cSumX = 0, cSumY = 0;
+    const n = pts.length;
+    for (let i = 0; i < n; i++) {
+      const p0 = pts[i];
+      const p1 = pts[(i + 1) % n];
+      if (p0.x < minX) minX = p0.x;
+      if (p0.x > maxX) maxX = p0.x;
+      if (p0.y < minY) minY = p0.y;
+      if (p0.y > maxY) maxY = p0.y;
+      const cr = p0.x * p1.y - p1.x * p0.y;
+      a2 += cr;
+      cSumX += (p0.x + p1.x) * cr;
+      cSumY += (p0.y + p1.y) * cr;
+    }
+
+    const bboxW = Math.max(0.1, maxX - minX);
+    const bboxH = Math.max(0.1, maxY - minY);
+
+    const isInside = (px, py) => {
+      let inside = false;
+      for (let i = 0, j = n - 1; i < n; j = i++) {
+        const xi = pts[i].x, yi = pts[i].y;
+        const xj = pts[j].x, yj = pts[j].y;
+        if (((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi)) {
+          inside = !inside;
+        }
+      }
+      return inside;
+    };
+
+    const spanAt = (px, py) => {
+      let leftX = -Infinity, rightX = Infinity;
+      let botY = -Infinity, topY = Infinity;
+      for (let i = 0; i < n; i++) {
+        const a = pts[i], b = pts[(i + 1) % n];
+        // Yatay kesim (y = py)
+        if ((a.y <= py && b.y > py) || (b.y <= py && a.y > py)) {
+          const ix = a.x + ((py - a.y) / (b.y - a.y)) * (b.x - a.x);
+          if (ix <= px && ix > leftX) leftX = ix;
+          if (ix >= px && ix < rightX) rightX = ix;
+        }
+        // Dikey kesim (x = px)
+        if ((a.x <= px && b.x > px) || (b.x <= px && a.x > px)) {
+          const iy = a.y + ((px - a.x) / (b.x - a.x)) * (b.y - a.y);
+          if (iy <= py && iy > botY) botY = iy;
+          if (iy >= py && iy < topY) topY = iy;
+        }
+      }
+      const w = (Number.isFinite(leftX) && Number.isFinite(rightX)) ? Math.max(0, rightX - leftX) : 0;
+      const h = (Number.isFinite(botY) && Number.isFinite(topY)) ? Math.max(0, topY - botY) : 0;
+      return { w, h, midX: Number.isFinite(leftX) && Number.isFinite(rightX) ? (leftX + rightX) / 2 : px, midY: Number.isFinite(botY) && Number.isFinite(topY) ? (botY + topY) / 2 : py };
+    };
+
+    let cx = Math.abs(a2) > 1e-6 ? cSumX / (3 * a2) : (minX + maxX) / 2;
+    let cy = Math.abs(a2) > 1e-6 ? cSumY / (3 * a2) : (minY + maxY) / 2;
+
+    if (!isInside(cx, cy)) {
+      // İçbükey (L / C şekilli) parsellerde kesinlikle parsel içinde kalan en geniş alanı bul
+      let bestScore = -1;
+      for (let gx = 1; gx <= 7; gx++) {
+        for (let gy = 1; gy <= 7; gy++) {
+          const tx = minX + (bboxW * gx) / 8;
+          const ty = minY + (bboxH * gy) / 8;
+          if (!isInside(tx, ty)) continue;
+          const sp = spanAt(tx, ty);
+          const sc = Math.min(sp.w, sp.h) * Math.sqrt(Math.max(0.01, sp.w * sp.h));
+          if (sc > bestScore) {
+            bestScore = sc;
+            // Yatay ve dikey ortayı sadece nokta hâlâ poligon içinde kalıyorsa uygula
+            const candX = isInside(sp.midX, ty) ? sp.midX : tx;
+            const candY = isInside(candX, sp.midY) ? sp.midY : ty;
+            cx = candX;
+            cy = candY;
+          }
+        }
+      }
+    }
+
+    const spCenter = spanAt(cx, cy);
+    const finalX = isInside(spCenter.midX, cy) ? spCenter.midX : cx;
+    const finalY = isInside(finalX, spCenter.midY) ? spCenter.midY : cy;
+    const spFinal = spanAt(finalX, finalY);
+
+    // Etiket bandının üst/alt çeyreğinde daralan köşeleri hesaba kat
+    let safeW = spFinal.w > 0 ? spFinal.w : bboxW * 0.6;
+    const safeH = spFinal.h > 0 ? spFinal.h : bboxH * 0.6;
+    const offY = safeH * 0.2;
+    if (offY > 0.05) {
+      const spUp = spanAt(finalX, finalY + offY);
+      const spDn = spanAt(finalX, finalY - offY);
+      if (spUp.w > 0) safeW = Math.min(safeW, spUp.w);
+      if (spDn.w > 0) safeW = Math.min(safeW, spDn.w);
+    }
+
+    return {
+      cx: finalX,
+      cy: finalY,
+      innerW: Math.max(0.5, safeW),
+      innerH: Math.max(0.5, safeH)
+    };
+  }
+
   removeTkgmParcel(parcelId) {
     if (!parcelId) return false;
     const beforeCount = this.entities.length;
@@ -2468,6 +5357,11 @@ export class CadView {
       this.drawSatelliteTiles(ctx);
     }
 
+    // 1.5 Draw Metric Coordinate Grid if enabled
+    if (this.showGrid) {
+      this.drawCoordinateGrid(ctx);
+    }
+
     if (this.entities.length > 0) {
       const fastFrame = this.isDragging || this.performanceMode;
     const detail = !fastFrame && this.zoom >= 0.55;
@@ -2488,6 +5382,18 @@ export class CadView {
     const vpMinY = Math.min(vMin.y, vMax.y);
     const vpMaxY = Math.max(vMin.y, vMax.y);
 
+    const pxPerMeter = this.bs() * this.zoom;
+    const pointDotsByColor = new Map();
+    const pointCrossByColor = new Map();
+    const taramaLayerCache = new Map();
+    const isTaramaLayer = (layerIdx) => {
+      if (taramaLayerCache.has(layerIdx)) return taramaLayerCache.get(layerIdx);
+      const ln = (this.layers && this.layers[layerIdx]) ? this.layers[layerIdx].toUpperCase() : '';
+      const res = ln.startsWith('TR_') || ln.includes('TARAMA');
+      taramaLayerCache.set(layerIdx, res);
+      return res;
+    };
+
     for (let mi = 0; mi < this.meta.length; mi++) {
       const m = this.meta[mi];
       const e = m.e;
@@ -2497,39 +5403,47 @@ export class CadView {
       if (m.maxX < vpMinX || m.minX > vpMaxX || m.maxY < vpMinY || m.minY > vpMaxY) continue;
 
       const strokeColor = this.color(e.layer);
+      const baseLw = this.performanceMode ? 1.0 : 1.4;
+      const entLw = this.lineWidthForLayer(e.layer, baseLw, e);
+      const entDash = this.dashForEntity(e);
 
       switch (e.kind) {
         case "Polygon": {
           ctx.strokeStyle = strokeColor;
-          ctx.beginPath();
-          ctx.moveTo(this.sx(e.points[0].x, e.points[0].y), this.sy(e.points[0].x, e.points[0].y));
+          ctx.lineWidth = entLw;
+          if (entDash) ctx.setLineDash(entDash);
+          const polyPath = new Path2D();
+          polyPath.moveTo(this.sx(e.points[0].x, e.points[0].y), this.sy(e.points[0].x, e.points[0].y));
           for (let i = 1; i < e.points.length; i++) {
-            ctx.lineTo(this.sx(e.points[i].x, e.points[i].y), this.sy(e.points[i].x, e.points[i].y));
+            polyPath.lineTo(this.sx(e.points[i].x, e.points[i].y), this.sy(e.points[i].x, e.points[i].y));
           }
-          ctx.closePath();
+          polyPath.closePath();
 
           if (allowFill && this.fillMode === this.FillMode.SOLID) {
             ctx.fillStyle = strokeColor;
             ctx.globalAlpha = 0.22;
-            ctx.fill();
+            ctx.fill(polyPath);
             ctx.globalAlpha = 1.0;
           } else if (allowFill && this.fillMode === this.FillMode.HATCH) {
             ctx.save();
-            ctx.clip();
+            ctx.clip(polyPath);
+            ctx.setLineDash([]);
             ctx.strokeStyle = "rgba(255, 190, 70, 0.4)";
             ctx.lineWidth = 1;
             const step = 18;
+            ctx.beginPath();
             for (let x = -this.height; x < this.width + this.height; x += step) {
-              ctx.beginPath();
               ctx.moveTo(x, 0);
               ctx.lineTo(x + this.height, this.height);
-              ctx.stroke();
             }
+            ctx.stroke();
             ctx.restore();
           }
-          ctx.stroke();
+          ctx.stroke(polyPath);
+          if (entDash) ctx.setLineDash([]);
 
-          if (labels && !this.hiddenTextLayers.has(e.layer) && m.area > 0.01) {
+          // TKGM parsellerinin kendi parsel içine oranlı sığan tek etiketi (isTkgmParcelLabel) olduğundan çift yazı çizme
+          if (labels && !e.tkgmId && !this.hiddenTextLayers.has(e.layer) && m.area > 0.01) {
             const cx = this.sx(m.cx, m.cy);
             const cy = this.sy(m.cx, m.cy);
             ctx.save();
@@ -2564,29 +5478,41 @@ export class CadView {
         }
 
         case "Circle": {
-          ctx.strokeStyle = strokeColor;
           const p = e.points[0];
+          const cx = this.sx(p.x, p.y);
+          const cy = this.sy(p.x, p.y);
           const r = e.radius * this.bs() * this.zoom;
+          if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(r) || r <= 0 || r > 500000) break;
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = entLw;
+          if (entDash) ctx.setLineDash(entDash);
           ctx.beginPath();
-          ctx.arc(this.sx(p.x, p.y), this.sy(p.x, p.y), Math.max(1, r), 0, Math.PI * 2);
+          ctx.arc(cx, cy, Math.max(1, r), 0, Math.PI * 2);
           ctx.stroke();
+          if (entDash) ctx.setLineDash([]);
           break;
         }
 
         case "Arc": {
-          ctx.strokeStyle = strokeColor;
           const p = e.points[0];
+          const cx = this.sx(p.x, p.y);
+          const cy = this.sy(p.x, p.y);
           const r = e.radius * this.bs() * this.zoom;
+          if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(r) || r <= 0 || r > 500000) break;
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = entLw;
+          if (entDash) ctx.setLineDash(entDash);
           ctx.beginPath();
           // NCZ yay açıları +X ekseninden radyan cinsindedir.
           // Canvas Y ekseni ters (aşağı doğru) olduğu için açı -angle ve anticlockwise=true olarak çizilir.
-          ctx.arc(this.sx(p.x, p.y), this.sy(p.x, p.y), Math.max(1, r), -e.startAngle, -e.endAngle, true);
+          ctx.arc(cx, cy, Math.max(1, r), -e.startAngle, -e.endAngle, true);
           ctx.stroke();
+          if (entDash) ctx.setLineDash([]);
           break;
         }
 
         case "Text": {
-          if (allowText && !this.hiddenTextLayers.has(e.layer) && e.text && e.text.trim()) {
+          if ((allowText || e.isTkgmParcelLabel) && !this.hiddenTextLayers.has(e.layer) && e.text && e.text.trim()) {
             textsToDraw.push({ e, strokeColor });
           }
           break;
@@ -2597,13 +5523,19 @@ export class CadView {
           const p = e.points[0];
           const x = this.sx(p.x, p.y);
           const y = this.sy(p.x, p.y);
-          const r = Math.min(24, Math.max(6, e.textHeight * this.bs() * this.zoom * 0.45));
+          const r = Math.min(18, Math.max(1.5, (e.textHeight || 2.0) * pxPerMeter * 0.4));
+          if (r < 2.4) {
+            let dp = pointDotsByColor.get(strokeColor);
+            if (!dp) { dp = new Path2D(); pointDotsByColor.set(strokeColor, dp); }
+            dp.rect(x - 1, y - 1, 2, 2);
+            break;
+          }
           ctx.save();
           ctx.translate(x, y);
           ctx.rotate((-e.rotation * Math.PI) / 180);
           ctx.strokeStyle = strokeColor;
           ctx.fillStyle = strokeColor;
-          ctx.lineWidth = 1.4;
+          ctx.lineWidth = r < 5 ? 1.0 : 1.3;
 
           const code = (e.symbolCode || 0) % 10;
           switch (code) {
@@ -2700,36 +5632,56 @@ export class CadView {
             const x = this.sx(p.x, p.y);
             const y = this.sy(p.x, p.y);
 
-            // Professional CAD Survey Point Marker
-            ctx.beginPath();
-            ctx.arc(x, y, this.showPoints ? 5 : 3.5, 0, Math.PI * 2);
-            ctx.strokeStyle = strokeColor;
-            ctx.lineWidth = 1.2;
-            ctx.stroke();
+            // Netcad stili sade & keskin nokta / balastro çizimi (Balastro kapalıysa gizlenir)
+            const tarama = isTaramaLayer(e.layer);
+            const balastroOn = this.showBalastro && !this.hiddenBalastroLayers.has(e.layer);
+            if (balastroOn) {
+              if (tarama || (pxPerMeter < 0.9 && !this.showPoints)) {
+                let dp = pointDotsByColor.get(strokeColor);
+                if (!dp) { dp = new Path2D(); pointDotsByColor.set(strokeColor, dp); }
+                const sz = tarama ? 1.5 : 2.0;
+                dp.rect(x - sz / 2, y - sz / 2, sz, sz);
+              } else {
+                const arm = (pxPerMeter >= 3.5 || this.showPoints) ? 3.2 : 2.2;
+                let cp = pointCrossByColor.get(strokeColor);
+                if (!cp) { cp = new Path2D(); pointCrossByColor.set(strokeColor, cp); }
+                cp.moveTo(x - arm, y);
+                cp.lineTo(x + arm, y);
+                cp.moveTo(x, y - arm);
+                cp.lineTo(x, y + arm);
 
-            ctx.beginPath();
-            ctx.arc(x, y, 1.2, 0, Math.PI * 2);
-            ctx.fillStyle = strokeColor;
-            ctx.fill();
-
-            // Collect point labels if enabled (Tabaka bazında ayrı ayrı kontrol edilir)
-            if (allowPointNames && !this.hiddenPointNameLayers.has(e.layer) && e.text && e.text.trim()) {
-              pointNamesToDraw.push({ x, y, text: e.text, color: strokeColor });
+                let dp = pointDotsByColor.get(strokeColor);
+                if (!dp) { dp = new Path2D(); pointDotsByColor.set(strokeColor, dp); }
+                dp.rect(x - 1, y - 1, 2, 2);
+              }
             }
 
-            // Show Elevation (Z Kot Değeri)
-            if (this.showElevations && !this.hiddenPointNameLayers.has(e.layer) && !this.hiddenTextLayers.has(e.layer) && p.z && p.z !== 0) {
-              const isLight = (this.theme === "light" && !this.satelliteEnabled);
-              ctx.fillStyle = isLight ? "#0284c7" : "#39c5cf";
-              ctx.font = "10px monospace";
-              ctx.fillText(`Z:${p.z.toFixed(2)}`, x + 7, y + 10);
+            // Nokta adlarını topla (tarama noktaları hariç; çakışma filtresi aşağıda uygulanır)
+            if (!tarama && allowPointNames && !this.hiddenPointNameLayers.has(e.layer) && e.text && e.text.trim()) {
+              pointNamesToDraw.push({
+                x, y,
+                text: e.text.trim(),
+                color: strokeColor,
+                z: (this.showElevations && !this.hiddenTextLayers.has(e.layer) && p.z && p.z !== 0) ? p.z : null
+              });
+            } else if (!tarama && this.showElevations && !this.hiddenPointNameLayers.has(e.layer) && !this.hiddenTextLayers.has(e.layer) && p.z && p.z !== 0 && pxPerMeter >= 1.2) {
+              pointNamesToDraw.push({
+                x, y,
+                text: '',
+                color: strokeColor,
+                z: p.z
+              });
             }
           } else {
-            let pth = batchedPaths.get(strokeColor);
-            if (!pth) {
-              pth = new Path2D();
-              batchedPaths.set(strokeColor, pth);
+            const lwKey = entLw.toFixed(1);
+            const dashKey = entDash ? entDash.join(',') : '';
+            const batchKey = `${strokeColor}|${lwKey}|${dashKey}`;
+            let bucket = batchedPaths.get(batchKey);
+            if (!bucket) {
+              bucket = { color: strokeColor, lineWidth: entLw, dash: entDash, path: new Path2D() };
+              batchedPaths.set(batchKey, bucket);
             }
+            const pth = bucket.path;
             pth.moveTo(this.sx(e.points[0].x, e.points[0].y), this.sy(e.points[0].x, e.points[0].y));
             for (let i = 1; i < e.points.length; i++) {
               pth.lineTo(this.sx(e.points[i].x, e.points[i].y), this.sy(e.points[i].x, e.points[i].y));
@@ -2738,22 +5690,40 @@ export class CadView {
         }
       }
 
-      if (this.showPoints && detail && e.kind !== "Text" && e.points.length < 500) {
-        ctx.fillStyle = strokeColor;
+      if (this.showPoints && detail && e.kind !== "Text" && e.kind !== "Point" && e.points.length < 500) {
+        let dp = pointDotsByColor.get(strokeColor);
+        if (!dp) { dp = new Path2D(); pointDotsByColor.set(strokeColor, dp); }
         for (let i = 0; i < e.points.length; i++) {
           const pt = e.points[i];
-          ctx.beginPath();
-          ctx.arc(this.sx(pt.x, pt.y), this.sy(pt.x, pt.y), 3, 0, Math.PI * 2);
-          ctx.fill();
+          const vx = this.sx(pt.x, pt.y);
+          const vy = this.sy(pt.x, pt.y);
+          dp.rect(vx - 1.5, vy - 1.5, 3, 3);
         }
       }
     }
 
-    // Render batched lines
-    ctx.lineWidth = this.performanceMode ? 1 : 1.4;
-    for (const [clr, pth] of batchedPaths.entries()) {
-      ctx.strokeStyle = clr;
-      ctx.stroke(pth);
+    // Render batched lines (renk + kalem kalınlığı + kesikli çizgi stili gruplu)
+    for (const bucket of batchedPaths.values()) {
+      ctx.strokeStyle = bucket.color;
+      ctx.lineWidth = bucket.lineWidth;
+      if (bucket.dash) ctx.setLineDash(bucket.dash);
+      ctx.stroke(bucket.path);
+      if (bucket.dash) ctx.setLineDash([]);
+    }
+
+    // Render batched crisp Netcad points (artı işaretleri ve sade noktalar)
+    if (pointCrossByColor.size > 0) {
+      ctx.lineWidth = 1.0;
+      for (const [clr, pth] of pointCrossByColor.entries()) {
+        ctx.strokeStyle = clr;
+        ctx.stroke(pth);
+      }
+    }
+    if (pointDotsByColor.size > 0) {
+      for (const [clr, pth] of pointDotsByColor.entries()) {
+        ctx.fillStyle = clr;
+        ctx.fill(pth);
+      }
     }
 
     // Render Drawing Texts (Yazıların Asla Kaybolmaması İçin Sağlamlaştırıldı)
@@ -2766,9 +5736,30 @@ export class CadView {
 
         if (x < -100 || x > this.width + 100 || y < -100 || y > this.height + 100) continue;
 
+        const lines = (e.text || "").split('\n');
         const textH = (typeof e.textHeight === "number" && !isNaN(e.textHeight) && e.textHeight > 0) ? e.textHeight : 3.0;
-        const fontSize = Math.min(160, Math.max(7, textH * this.bs() * this.zoom * (this.textScale || 1.0)));
-        if (fontSize < 5) continue;
+        let fontSize;
+
+        if (e.fitBoxW > 0 && e.fitBoxH > 0) {
+          // Sorgulanan parsel yazısını kendi parsel sınırları içine milimetrik sığdır (asla taşmaz)
+          const availW = e.fitBoxW * pxPerMeter;
+          const availH = e.fitBoxH * pxPerMeter;
+          if (availW < 18 || availH < 10) continue;
+
+          ctx.font = `700 100px 'Segoe UI', Arial, sans-serif`;
+          let maxRefW = 1;
+          for (let li = 0; li < lines.length; li++) {
+            const w = ctx.measureText(lines[li]).width;
+            if (w > maxRefW) maxRefW = w;
+          }
+          const byW = (availW / maxRefW) * 100;
+          const byH = availH / (lines.length * 1.28);
+          fontSize = Math.min(28, byW, byH);
+          if (fontSize < 5.5) continue;
+        } else {
+          fontSize = Math.min(160, Math.max(7, textH * pxPerMeter * (this.textScale || 1.0)));
+          if (fontSize < 5) continue;
+        }
 
         ctx.save();
         ctx.translate(x, y);
@@ -2776,19 +5767,28 @@ export class CadView {
         ctx.rotate(rotRad);
 
         const isLight = (this.theme === "light" && !this.satelliteEnabled);
-        ctx.font = `600 ${Math.round(fontSize)}px 'Segoe UI', Arial, sans-serif`;
+        ctx.font = `${e.isTkgmParcelLabel ? 700 : 600} ${fontSize.toFixed(1)}px 'Segoe UI', Arial, sans-serif`;
         ctx.textAlign = (e.align === 1 ? "center" : (e.align === 2 ? "right" : "left"));
         ctx.textBaseline = "middle";
 
-        // Halo outline: Açık temada beyaz, koyu/uyduda koyu kontrast
-        const haloColor = isLight ? "rgba(255, 255, 255, 0.95)" : "rgba(0, 0, 0, 0.92)";
-        const textColor = isLight ? (strokeColor === "#ffffff" ? "#0f172a" : strokeColor) : strokeColor;
+        // Halo outline: Yazının kendi gerçek rengini bozmadan kontrast halo uygula
+        let textLum = 0;
+        const cm = (typeof strokeColor === 'string') ? strokeColor.match(/(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/) : null;
+        if (cm) {
+          textLum = 0.299 * parseInt(cm[1], 10) + 0.587 * parseInt(cm[2], 10) + 0.114 * parseInt(cm[3], 10);
+        } else if (typeof strokeColor === 'string' && strokeColor.startsWith('#') && strokeColor.length >= 7) {
+          const r = parseInt(strokeColor.slice(1, 3), 16);
+          const g = parseInt(strokeColor.slice(3, 5), 16);
+          const b = parseInt(strokeColor.slice(5, 7), 16);
+          textLum = 0.299 * r + 0.587 * g + 0.114 * b;
+        }
+        const haloColor = (textLum < 128) ? "rgba(255, 255, 255, 0.85)" : "rgba(0, 0, 0, 0.85)";
+        const textColor = strokeColor;
 
         ctx.strokeStyle = haloColor;
-        ctx.lineWidth = Math.max(2.5, fontSize * 0.22);
+        ctx.lineWidth = Math.max(2.0, fontSize * 0.22);
         ctx.lineJoin = "round";
 
-        const lines = (e.text || "").split('\n');
         const lineSpacing = fontSize * 1.25;
         const startY = -((lines.length - 1) * lineSpacing) / 2;
 
@@ -2802,38 +5802,122 @@ export class CadView {
       }
     }
 
-    // Render Point Names / Numbers (Nokta Adları - Yüksek Kontrastlı CAD Rozeti)
-    if (this.showPointNames && pointNamesToDraw.length > 0) {
+    // Render Point Names / Numbers (Çakışma Önleyici Temiz Netcad Nokta Etiketleri)
+    if ((this.showPointNames || this.showElevations) && pointNamesToDraw.length > 0 && !this.isDragging) {
       const isLight = (this.theme === "light" && !this.satelliteEnabled);
       const scale = this.textScale || 1.0;
-      const baseFontSize = Math.max(9, Math.round(11 * scale));
-      ctx.font = `bold ${baseFontSize}px 'Segoe UI', Arial, sans-serif`;
+      const baseFontSize = Math.max(9, Math.round(10.5 * scale));
+      ctx.font = `600 ${baseFontSize}px 'Segoe UI', Arial, sans-serif`;
+      ctx.textAlign = "left";
       ctx.textBaseline = "middle";
+      ctx.lineJoin = "round";
+
+      // Ekran uzayı ızgara çakışma filtresi (etiketlerin üst üste yığılıp balastrolu görünmesini önler)
+      const cellW = 54;
+      const cellH = Math.max(15, baseFontSize + 5);
+      const occupied = new Set();
 
       for (let i = 0; i < pointNamesToDraw.length; i++) {
         const pt = pointNamesToDraw[i];
-        const text = pt.text;
-        const textW = ctx.measureText(text).width;
-        const badgeX = pt.x + 8;
-        const badgeY = pt.y - 1;
+        const label = pt.text || (pt.z !== null ? `Z:${pt.z.toFixed(2)}` : '');
+        if (!label) continue;
 
-        // Nokta Adı Arka Plan Kontrast Rozeti
-        ctx.fillStyle = isLight ? "rgba(255, 255, 255, 0.88)" : "rgba(15, 23, 42, 0.85)";
-        ctx.fillRect(badgeX - 2, badgeY - (baseFontSize / 2) - 2, textW + 4, baseFontSize + 4);
+        const lx = pt.x + 5;
+        const ly = pt.y - 3;
+        if (lx < -40 || lx > this.width + 40 || ly < -20 || ly > this.height + 20) continue;
 
-        ctx.strokeStyle = isLight ? "rgba(255, 255, 255, 0.95)" : "rgba(0, 0, 0, 0.9)";
-        ctx.lineWidth = 2.4;
-        ctx.lineJoin = "round";
-        ctx.strokeText(text, badgeX, badgeY);
+        const gx = Math.floor(lx / cellW);
+        const gy = Math.floor(ly / cellH);
+        const key = `${gx},${gy}`;
+        if (occupied.has(key)) continue;
+        occupied.add(key);
 
-        ctx.fillStyle = pt.color || (isLight ? "#0f172a" : "#f8fafc");
-        ctx.fillText(text, badgeX, badgeY);
+        // Yazının gerçek tabaka rengine göre ince okunabilirlik konturu (kutu balonu yok)
+        const clr = pt.color || (isLight ? "#0f172a" : "#f8fafc");
+        let lum = 0;
+        const cm = (typeof clr === 'string') ? clr.match(/(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/) : null;
+        if (cm) lum = 0.299 * parseInt(cm[1], 10) + 0.587 * parseInt(cm[2], 10) + 0.114 * parseInt(cm[3], 10);
+        else if (typeof clr === 'string' && clr.startsWith('#') && clr.length >= 7) {
+          lum = 0.299 * parseInt(clr.slice(1, 3), 16) + 0.587 * parseInt(clr.slice(3, 5), 16) + 0.114 * parseInt(clr.slice(5, 7), 16);
+        }
+
+        ctx.strokeStyle = (lum < 128) ? "rgba(255, 255, 255, 0.85)" : "rgba(0, 0, 0, 0.85)";
+        ctx.lineWidth = 2.2;
+        ctx.strokeText(label, lx, ly);
+        ctx.fillStyle = clr;
+        ctx.fillText(label, lx, ly);
+
+        if (pt.text && pt.z !== null && pxPerMeter >= 1.2) {
+          const zText = `Z:${pt.z.toFixed(2)}`;
+          ctx.strokeText(zText, lx, ly + baseFontSize + 1);
+          ctx.fillStyle = isLight ? "#0284c7" : "#38bdf8";
+          ctx.fillText(zText, lx, ly + baseFontSize + 1);
+        }
       }
     }
 
     // Render Selected Entity
     if (this.selected) {
       const e = this.selected;
+      const drawEndpointBadge = (px, py, tag, pt, bgColor, alignRight, placeAbove) => {
+        const txt = `${tag} • Y:${pt.x.toFixed(3)}  X:${pt.y.toFixed(3)}`;
+        ctx.save();
+        ctx.font = "700 10.5px ui-monospace, SFMono-Regular, Consolas, monospace";
+        const tw = ctx.measureText(txt).width;
+        const padX = 7;
+        const boxW = tw + padX * 2;
+        const boxH = 20;
+        let bx = alignRight ? (px - boxW - 10) : (px + 10);
+        let by = placeAbove ? (py - boxH - 8) : (py + 8);
+        // Ekran dışına taşmayı engelle
+        bx = Math.max(6, Math.min(w - boxW - 6, bx));
+        by = Math.max(6, Math.min(h - boxH - 6, by));
+
+        // İnce bağlantı çizgisi
+        ctx.strokeStyle = bgColor;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(alignRight ? bx + boxW : bx, by + boxH / 2);
+        ctx.stroke();
+
+        // Kutu arka planı
+        ctx.fillStyle = "rgba(15, 23, 42, 0.90)";
+        ctx.strokeStyle = bgColor;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        if (ctx.roundRect) {
+          ctx.roundRect(bx, by, boxW, boxH, 4);
+        } else {
+          ctx.rect(bx, by, boxW, boxH);
+        }
+        ctx.fill();
+        ctx.stroke();
+
+        // Renkli etiket sol şeridi
+        ctx.fillStyle = bgColor;
+        ctx.fillRect(bx, by, 4, boxH);
+
+        // Koordinat metni
+        ctx.fillStyle = "#f8fafc";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(txt, bx + padX + 2, by + boxH / 2 + 0.5);
+        ctx.restore();
+      };
+
+      const drawEndpointMarker = (px, py, fillColor) => {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(px, py, 6.5, 0, Math.PI * 2);
+        ctx.fillStyle = fillColor;
+        ctx.fill();
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+        ctx.restore();
+      };
+
       ctx.strokeStyle = "#ea580c";
       ctx.lineWidth = 3.5;
       if (e.kind === "Polygon") {
@@ -2860,13 +5944,120 @@ export class CadView {
             this.drawEdgeLabelBadge(ctx, this.sx(mx, my), this.sy(mx, my), len, angle, -14);
           }
         }
+      } else if (e.kind === "Arc" && e.radius > 0 && e.points.length >= 1) {
+        const c = e.points[0];
+        const cx = this.sx(c.x, c.y);
+        const cy = this.sy(c.x, c.y);
+        const rPx = Math.max(1, e.radius * this.bs() * this.zoom);
+        // Parlak dış hale + turuncu çizgi
+        ctx.save();
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+        ctx.lineWidth = 6.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rPx, -e.startAngle, -e.endAngle, true);
+        ctx.stroke();
+        ctx.strokeStyle = "#ea580c";
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rPx, -e.startAngle, -e.endAngle, true);
+        ctx.stroke();
+        ctx.restore();
+
+        const ep = this.getEntityEndpoints(e);
+        if (ep && ep.start && ep.end) {
+          const sx0 = this.sx(ep.start.x, ep.start.y);
+          const sy0 = this.sy(ep.start.x, ep.start.y);
+          const sx1 = this.sx(ep.end.x, ep.end.y);
+          const sy1 = this.sy(ep.end.x, ep.end.y);
+          drawEndpointMarker(sx0, sy0, "#16a34a");
+          drawEndpointMarker(sx1, sy1, "#dc2626");
+          const startRight = sx0 > sx1;
+          drawEndpointBadge(sx0, sy0, "BAŞ", ep.start, "#16a34a", !startRight, true);
+          drawEndpointBadge(sx1, sy1, "BİT", ep.end, "#dc2626", startRight, false);
+        }
+      } else if (e.kind === "Circle" && e.radius > 0 && e.points.length >= 1) {
+        const c = e.points[0];
+        const rPx = Math.max(2, e.radius * this.bs() * this.zoom);
+        ctx.beginPath();
+        ctx.arc(this.sx(c.x, c.y), this.sy(c.x, c.y), rPx, 0, Math.PI * 2);
+        ctx.stroke();
       } else if (e.points.length > 1) {
+        // Kapalı alan olmayan çizgi / kırık hat vurgusu
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+        ctx.lineWidth = 6.5;
         ctx.beginPath();
         ctx.moveTo(this.sx(e.points[0].x, e.points[0].y), this.sy(e.points[0].x, e.points[0].y));
         for (let i = 1; i < e.points.length; i++) {
           ctx.lineTo(this.sx(e.points[i].x, e.points[i].y), this.sy(e.points[i].x, e.points[i].y));
         }
         ctx.stroke();
+
+        ctx.strokeStyle = "#ea580c";
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(this.sx(e.points[0].x, e.points[0].y), this.sy(e.points[0].x, e.points[0].y));
+        for (let i = 1; i < e.points.length; i++) {
+          ctx.lineTo(this.sx(e.points[i].x, e.points[i].y), this.sy(e.points[i].x, e.points[i].y));
+        }
+        ctx.stroke();
+        ctx.restore();
+
+        // Ara kırık noktaları
+        if (e.points.length > 2 && e.points.length <= 200) {
+          ctx.save();
+          ctx.fillStyle = "#f97316";
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.5;
+          for (let i = 1; i < e.points.length - 1; i++) {
+            const vx = this.sx(e.points[i].x, e.points[i].y);
+            const vy = this.sy(e.points[i].x, e.points[i].y);
+            ctx.beginPath();
+            ctx.arc(vx, vy, 3.8, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        // Kenar uzunluğu etiketi (2 noktalı çizgide her zaman, kırık hatta <= 30 kenarda)
+        if (e.points.length === 2 || (e.points.length <= 31 && this.zoom >= 0.4)) {
+          for (let i = 0; i < e.points.length - 1; i++) {
+            const a = e.points[i];
+            const b = e.points[i + 1];
+            const len = Math.hypot(a.x - b.x, a.y - b.y);
+            if (len < 0.001) continue;
+            const sx0 = this.sx(a.x, a.y);
+            const sy0 = this.sy(a.x, a.y);
+            const sx1 = this.sx(b.x, b.y);
+            const sy1 = this.sy(b.x, b.y);
+            const segPx = Math.hypot(sx1 - sx0, sy1 - sy0);
+            if (e.points.length > 2 && segPx < 36) continue;
+            const mx = (a.x + b.x) / 2.0;
+            const my = (a.y + b.y) / 2.0;
+            const angle = Math.atan2(sy1 - sy0, sx1 - sx0);
+            this.drawEdgeLabelBadge(ctx, this.sx(mx, my), this.sy(mx, my), len, angle, -14);
+          }
+        }
+
+        // Başlangıç (Yeşil) ve Bitiş (Kırmızı) noktaları + koordinat rozetleri
+        const startPt = e.points[0];
+        const endPt = e.points[e.points.length - 1];
+        const sx0 = this.sx(startPt.x, startPt.y);
+        const sy0 = this.sy(startPt.x, startPt.y);
+        const sx1 = this.sx(endPt.x, endPt.y);
+        const sy1 = this.sy(endPt.x, endPt.y);
+
+        drawEndpointMarker(sx0, sy0, "#16a34a");
+        drawEndpointMarker(sx1, sy1, "#dc2626");
+
+        // İki rozetin üst üste binmemesi için başlangıç/bitiş yönüne göre yerleştir
+        const startOnLeft = sx0 <= sx1;
+        const startHigher = sy0 <= sy1;
+        drawEndpointBadge(sx0, sy0, "BAŞ", startPt, "#16a34a", startOnLeft, startHigher);
+        drawEndpointBadge(sx1, sy1, "BİT", endPt, "#dc2626", !startOnLeft, !startHigher);
       } else if (e.points.length === 1) {
         ctx.beginPath();
         ctx.arc(this.sx(e.points[0].x, e.points[0].y), this.sy(e.points[0].x, e.points[0].y), 10, 0, Math.PI * 2);
@@ -2895,22 +6086,29 @@ export class CadView {
 
     // Saved Points
     if (this.savedPoints.length > 0) {
-      ctx.strokeStyle = "#ffd700";
-      ctx.fillStyle = "#ffd700";
-      ctx.lineWidth = 2;
-      ctx.font = "11px monospace";
+      ctx.save();
+      ctx.font = "700 11px ui-monospace, SFMono-Regular, monospace";
       this.savedPoints.forEach((p, idx) => {
         const x = this.sx(p.x, p.y);
         const y = this.sy(p.x, p.y);
+        if (x < -30 || x > w + 30 || y < -30 || y > h + 30) return;
+        ctx.strokeStyle = isLight ? "#0284c7" : "#ffd700";
+        ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(x, y, 6, 0, Math.PI * 2);
+        ctx.arc(x, y, 5.5, 0, Math.PI * 2);
         ctx.stroke();
         ctx.beginPath();
-        ctx.moveTo(x - 9, y); ctx.lineTo(x + 9, y);
-        ctx.moveTo(x, y - 9); ctx.lineTo(x, y + 9);
+        ctx.moveTo(x - 8, y); ctx.lineTo(x + 8, y);
+        ctx.moveTo(x, y - 8); ctx.lineTo(x, y + 8);
         ctx.stroke();
-        ctx.fillText(`N${idx + 1}`, x + 8, y - 6);
+        const lbl = p.name || `N${idx + 1}`;
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = isLight ? "rgba(255,255,255,0.92)" : "rgba(0,0,0,0.85)";
+        ctx.strokeText(lbl, x + 8, y - 6);
+        ctx.fillStyle = isLight ? "#0369a1" : "#ffd700";
+        ctx.fillText(lbl, x + 8, y - 6);
       });
+      ctx.restore();
     }
 
     // Measurement Points & Line
@@ -3017,8 +6215,13 @@ export class CadView {
     }
     } // End of if (this.entities.length > 0)
 
+    // 60 FPS Çoklu İkili Vektör İmar Planı Katmanları (NCZ açık olsun veya olmasın her zaman çizilir!)
+    if (this.hasVisibleImarPlans()) {
+      this.drawImarOverlay(ctx);
+    }
+
     // Active Beacon Radar Reticle (Her zaman çizilebilir)
-    if (this.activeBeacon) {
+    if (!this._isPrintRender && this.activeBeacon) {
       this.drawBeacon(ctx);
     }
 
@@ -3028,65 +6231,521 @@ export class CadView {
     // İmar Çekme Mesafesi ve Yapı Yaklaşma Sınırı Canlı Önizlemesi
     this.drawSetbackPreview(ctx);
 
-    this.drawScaleBar(ctx);
+    // A4 Çıktı Pencere Seçimi (NCZ açık olsun/olmasın her zaman en üstte görünür)
+    if (!this._isPrintRender && this.printWindow && this.printWindowStart && this.printWindowNow) {
+      const x1 = this.sx(this.printWindowStart.x, this.printWindowStart.y);
+      const y1 = this.sy(this.printWindowStart.x, this.printWindowStart.y);
+      const x2 = this.sx(this.printWindowNow.x, this.printWindowNow.y);
+      const y2 = this.sy(this.printWindowNow.x, this.printWindowNow.y);
+      const rx = Math.min(x1, x2);
+      const ry = Math.min(y1, y2);
+      const rw = Math.abs(x2 - x1);
+      const rh = Math.abs(y2 - y1);
+
+      ctx.save();
+      // Dış alanı hafif karart, seçili A4 alanını net bırak
+      ctx.fillStyle = "rgba(15, 23, 42, 0.28)";
+      ctx.beginPath();
+      ctx.rect(0, 0, this.width, this.height);
+      ctx.rect(rx, ry, rw, rh);
+      ctx.fill("evenodd");
+
+      ctx.strokeStyle = "#0ea5e9";
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([7, 4]);
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.setLineDash([]);
+
+      // Köşe çerçeve işaretleri
+      const cs = 10;
+      ctx.strokeStyle = "#f97316";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(rx, ry + cs); ctx.lineTo(rx, ry); ctx.lineTo(rx + cs, ry);
+      ctx.moveTo(rx + rw - cs, ry); ctx.lineTo(rx + rw, ry); ctx.lineTo(rx + rw, ry + cs);
+      ctx.moveTo(rx, ry + rh - cs); ctx.lineTo(rx, ry + rh); ctx.lineTo(rx + cs, ry + rh);
+      ctx.moveTo(rx + rw - cs, ry + rh); ctx.lineTo(rx + rw, ry + rh); ctx.lineTo(rx + rw, ry + rh - cs);
+      ctx.stroke();
+
+      // Canlı boyut & yön rozeti
+      const wM = Math.abs(this.printWindowNow.x - this.printWindowStart.x);
+      const hM = Math.abs(this.printWindowNow.y - this.printWindowStart.y);
+      const orientLbl = rw >= rh ? "A4 YATAY" : "A4 DİKEY";
+      const badgeTxt = `${orientLbl}  •  ${wM.toFixed(1)} m × ${hM.toFixed(1)} m`;
+      ctx.font = "700 11.5px ui-monospace, SFMono-Regular, Consolas, monospace";
+      const tw = ctx.measureText(badgeTxt).width;
+      const bx = Math.max(8, Math.min(this.width - tw - 24, rx + rw / 2 - tw / 2 - 8));
+      const by = ry > 34 ? ry - 30 : ry + 8;
+      ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
+      ctx.fillRect(bx, by, tw + 16, 22);
+      ctx.strokeStyle = "#0ea5e9";
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(bx, by, tw + 16, 22);
+      ctx.fillStyle = "#f8fafc";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(badgeTxt, bx + 8, by + 11);
+      ctx.restore();
+    }
+
+    if (!this._isPrintRender) {
+      this.drawScaleBar(ctx);
+    }
 
     // Kuşbakışı Minimap güncelle (Throttled: Sürükleme anında render kasmalarını önler)
-    if (this.showMinimap && this.minimapCanvas) {
+    if (!this._isPrintRender && this.showMinimap && this.minimapCanvas) {
       const now = performance.now();
       if (!this.isDragging && (now - this.lastMinimapDraw > 140)) {
         this.lastMinimapDraw = now;
         this.drawMinimap();
       }
     }
+
+    // Harici koordinatlı katman senkronizasyonu
+    if (!this._isPrintRender && typeof this.onRender === "function") {
+      this.onRender();
+    }
+  }
+
+  // =========================================================================
+  // 60 FPS ÇOKLU İKİLİ VEKTÖR İMAR PLANI (.esobin / Float32Array) MOTORU
+  // =========================================================================
+  hasVisibleImarPlans() {
+    if (this.imarPlans && this.imarPlans.size > 0) {
+      for (const p of this.imarPlans.values()) {
+        if (p && p.loaded && p.visible) return true;
+      }
+    }
+    return !!(this.imarOverlay && this.imarOverlay.visible && this.imarOverlay.loaded);
+  }
+
+  loadImarBinary(arrayBuffer, planId = 'cihanbeyli') {
+    if (!arrayBuffer || arrayBuffer.byteLength < 12) {
+      throw new Error("Geçersiz .esobin ikili dosyası");
+    }
+    const dv = new DataView(arrayBuffer);
+    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    if (magic !== "ESOB") {
+      throw new Error("Bozuk .esobin başlığı (ESOB bekleniyordu)");
+    }
+    const version = dv.getUint32(4, true);
+    if (version !== 1) {
+      throw new Error(`Desteklenmeyen .esobin sürümü: ${version}`);
+    }
+    const metaLen = dv.getUint32(8, true);
+    const pad4 = (n) => (n + 3) & ~3;
+    const decoder = new TextDecoder("utf-8");
+    const metaStr = decoder.decode(new Uint8Array(arrayBuffer, 12, metaLen));
+    const meta = JSON.parse(metaStr);
+
+    let off = 12 + pad4(metaLen);
+    const parsedLayers = [];
+
+    for (const lm of meta.layers) {
+      const lines = lm.lineCount > 0 ? new Float32Array(arrayBuffer, off, lm.lineCount * 4) : null;
+      off += lm.lineCount * 16;
+
+      const circles = lm.circleCount > 0 ? new Float32Array(arrayBuffer, off, lm.circleCount * 3) : null;
+      off += lm.circleCount * 12;
+
+      const arcs = lm.arcCount > 0 ? new Float32Array(arrayBuffer, off, lm.arcCount * 5) : null;
+      off += lm.arcCount * 20;
+
+      const polyMeta = lm.polyCount > 0 ? new Int32Array(arrayBuffer, off, lm.polyCount * 2) : null;
+      off += lm.polyCount * 8;
+
+      const polyVerts = lm.polyVertCount > 0 ? new Float32Array(arrayBuffer, off, lm.polyVertCount * 2) : null;
+      off += lm.polyVertCount * 8;
+
+      const textNums = lm.textCount > 0 ? new Float32Array(arrayBuffer, off, lm.textCount * 4) : null;
+      off += lm.textCount * 16;
+
+      let textStrs = null;
+      if (lm.textBlobBytes > 0) {
+        const blobStr = decoder.decode(new Uint8Array(arrayBuffer, off, lm.textBlobBytes));
+        textStrs = blobStr.split("\0");
+        off += pad4(lm.textBlobBytes);
+      }
+
+      parsedLayers.push({
+        id: lm.id,
+        name: lm.name,
+        color: lm.color || "#1e293b",
+        satColor: lm.satColor || "#fde047",
+        width: lm.width || 1.2,
+        dash: Array.isArray(lm.dash) ? lm.dash : [],
+        count: lm.count,
+        lines,
+        circles,
+        arcs,
+        polyMeta,
+        polyVerts,
+        textNums,
+        textStrs
+      });
+    }
+
+    const existing = this.imarPlans.get(planId);
+    const planObj = {
+      id: planId,
+      loaded: true,
+      visible: existing ? existing.visible : false,
+      meta,
+      layers: parsedLayers,
+      hiddenLayers: existing ? existing.hiddenLayers : new Set()
+    };
+    this.imarPlans.set(planId, planObj);
+
+    // Geriye uyumluluk: son yüklenen planı ana overlay alanına da yansıt
+    this.imarOverlay.meta = meta;
+    this.imarOverlay.layers = parsedLayers;
+    this.imarOverlay.loaded = true;
+    return meta;
+  }
+
+  drawImarOverlay(ctx) {
+    const ov = this.imarOverlay;
+    if (!ov) return;
+
+    const plansToDraw = [];
+    if (this.imarPlans && this.imarPlans.size > 0) {
+      for (const p of this.imarPlans.values()) {
+        if (p && p.loaded && p.visible && p.meta) plansToDraw.push(p);
+      }
+    }
+    if (plansToDraw.length === 0 && ov.visible && ov.loaded && ov.meta) {
+      plansToDraw.push(ov);
+    }
+    if (plansToDraw.length === 0) return;
+
+    const s = Math.max(0.000001, this.bs() * this.zoom);
+    const cx = (this.minX + this.maxX) / 2.0;
+    const cy = (this.minY + this.maxY) / 2.0;
+    const padPx = 60;
+
+    const isSatMode = ov.styleMode === 'satellite';
+    const isMonoMode = ov.styleMode === 'mono';
+    const fastDrag = this.isDragging;
+    const minSegWorld = fastDrag ? (1.6 / s) : (0.65 / s);
+    const minRadWorld = fastDrag ? (1.2 / s) : (0.6 / s);
+    const drawTexts = ov.showTexts && !fastDrag && s >= 0.16;
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0.05, Math.min(1.0, ov.opacity));
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    const occupiedTextCells = drawTexts && s < 1.8 ? new Set() : null;
+    const haloColor = (isSatMode || this.satelliteEnabled || this.theme === "dark")
+      ? "rgba(15, 23, 42, 0.88)"
+      : "rgba(255, 255, 255, 0.88)";
+
+    for (let pi = 0; pi < plansToDraw.length; pi++) {
+      const plan = plansToDraw[pi];
+      const meta = plan.meta;
+      const hiddenSet = plan.hiddenLayers || ov.hiddenLayers;
+      const originX = meta.originX;
+      const originY = meta.originY;
+
+      const baseSx = (originX - cx) * s + this.width / 2.0 + this.ox;
+      const baseSy = (cy - originY) * s + this.height / 2.0 + this.oy;
+
+      const lvMinX = (-padPx - baseSx) / s;
+      const lvMaxX = (this.width + padPx - baseSx) / s;
+      const lvMinY = (baseSy - (this.height + padPx)) / s;
+      const lvMaxY = (baseSy + padPx) / s;
+
+      // Bu imar planı ekran dışındaysa sıfır maliyetle atla
+      if (meta.width < lvMinX || 0 > lvMaxX || meta.height < lvMinY || 0 > lvMaxY) continue;
+
+      for (let li = 0; li < plan.layers.length; li++) {
+        const lyr = plan.layers[li];
+        if (hiddenSet && hiddenSet.has(lyr.id)) continue;
+
+        const strokeCol = isMonoMode
+          ? (this.satelliteEnabled || this.theme === "dark" ? "#f8fafc" : "#111827")
+          : (isSatMode ? lyr.satColor : lyr.color);
+        const lw = (isSatMode ? lyr.width + 0.2 : lyr.width) * (fastDrag ? 0.95 : 1.0);
+
+        ctx.strokeStyle = strokeCol;
+        ctx.lineWidth = lw;
+        if (lyr.dash && lyr.dash.length > 0 && !fastDrag) {
+          ctx.setLineDash(lyr.dash);
+        } else {
+          ctx.setLineDash([]);
+        }
+
+        if (lyr.lines) {
+          const arr = lyr.lines;
+          const len = arr.length;
+          ctx.beginPath();
+          let hasAny = false;
+          for (let i = 0; i < len; i += 4) {
+            const x0 = arr[i], y0 = arr[i + 1], x1 = arr[i + 2], y1 = arr[i + 3];
+            const mx0 = x0 < x1 ? x0 : x1;
+            const mx1 = x0 < x1 ? x1 : x0;
+            if (mx1 < lvMinX || mx0 > lvMaxX) continue;
+            const my0 = y0 < y1 ? y0 : y1;
+            const my1 = y0 < y1 ? y1 : y0;
+            if (my1 < lvMinY || my0 > lvMaxY) continue;
+            if ((mx1 - mx0) < minSegWorld && (my1 - my0) < minSegWorld) continue;
+
+            ctx.moveTo(baseSx + x0 * s, baseSy - y0 * s);
+            ctx.lineTo(baseSx + x1 * s, baseSy - y1 * s);
+            hasAny = true;
+          }
+          if (hasAny) ctx.stroke();
+        }
+
+        if (lyr.polyMeta && lyr.polyVerts) {
+          const pm = lyr.polyMeta;
+          const pv = lyr.polyVerts;
+          ctx.beginPath();
+          let hasAny = false;
+          for (let i = 0; i < pm.length; i += 2) {
+            const vOff = pm[i] * 2;
+            const signedLen = pm[i + 1];
+            const closed = signedLen < 0;
+            const count = closed ? -signedLen : signedLen;
+            if (count < 2) continue;
+
+            ctx.moveTo(baseSx + pv[vOff] * s, baseSy - pv[vOff + 1] * s);
+            for (let k = 1; k < count; k++) {
+              const vi = vOff + k * 2;
+              ctx.lineTo(baseSx + pv[vi] * s, baseSy - pv[vi + 1] * s);
+            }
+            if (closed) ctx.closePath();
+            hasAny = true;
+          }
+          if (hasAny) ctx.stroke();
+        }
+
+        if (lyr.circles) {
+          const arr = lyr.circles;
+          const len = arr.length;
+          ctx.beginPath();
+          let hasAny = false;
+          for (let i = 0; i < len; i += 3) {
+            const x = arr[i], y = arr[i + 1], r = arr[i + 2];
+            if (r < minRadWorld) continue;
+            if (x + r < lvMinX || x - r > lvMaxX || y + r < lvMinY || y - r > lvMaxY) continue;
+            const px = baseSx + x * s;
+            const py = baseSy - y * s;
+            const pr = r * s;
+            ctx.moveTo(px + pr, py);
+            ctx.arc(px, py, pr, 0, Math.PI * 2);
+            hasAny = true;
+          }
+          if (hasAny) ctx.stroke();
+        }
+
+        if (lyr.arcs) {
+          const arr = lyr.arcs;
+          const len = arr.length;
+          ctx.beginPath();
+          let hasAny = false;
+          for (let i = 0; i < len; i += 5) {
+            const x = arr[i], y = arr[i + 1], r = arr[i + 2];
+            if (r < minRadWorld) continue;
+            if (x + r < lvMinX || x - r > lvMaxX || y + r < lvMinY || y - r > lvMaxY) continue;
+            const sa = arr[i + 3], ea = arr[i + 4];
+            const px = baseSx + x * s;
+            const py = baseSy - y * s;
+            const pr = r * s;
+            ctx.moveTo(px + pr * Math.cos(sa), py - pr * Math.sin(sa));
+            ctx.arc(px, py, pr, -sa, -ea, true);
+            hasAny = true;
+          }
+          if (hasAny) ctx.stroke();
+        }
+
+        if (drawTexts && lyr.textNums && lyr.textStrs) {
+          const tn = lyr.textNums;
+          const ts = lyr.textStrs;
+          ctx.setLineDash([]);
+          ctx.fillStyle = strokeCol;
+          ctx.strokeStyle = haloColor;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "alphabetic";
+          let lastFontPx = -1;
+
+          for (let i = 0, ti = 0; i < tn.length; i += 4, ti++) {
+            const x = tn[i], y = tn[i + 1];
+            if (x < lvMinX || x > lvMaxX || y < lvMinY || y > lvMaxY) continue;
+            const hPx = tn[i + 2] * s;
+            if (hPx < 4.5) continue;
+
+            const px = baseSx + x * s;
+            const py = baseSy - y * s;
+
+            if (occupiedTextCells) {
+              const cellKey = (((px / 26) | 0) << 16) ^ ((py / 13) | 0);
+              if (occupiedTextCells.has(cellKey)) continue;
+              occupiedTextCells.add(cellKey);
+            }
+
+            const fontPx = Math.min(28, Math.max(8, Math.round(hPx)));
+            if (fontPx !== lastFontPx) {
+              ctx.font = `600 ${fontPx}px 'Segoe UI', Arial, sans-serif`;
+              ctx.lineWidth = Math.max(1.8, fontPx * 0.22);
+              lastFontPx = fontPx;
+            }
+
+            const str = ts[ti];
+            if (!str) continue;
+            const rotDeg = tn[i + 3];
+            if (Math.abs(rotDeg) > 0.05) {
+              ctx.save();
+              ctx.translate(px, py);
+              ctx.rotate((-rotDeg * Math.PI) / 180);
+              ctx.strokeText(str, 0, 0);
+              ctx.fillText(str, 0, 0);
+              ctx.restore();
+            } else {
+              ctx.strokeText(str, px, py);
+              ctx.fillText(str, px, py);
+            }
+          }
+        }
+      }
+    }
+
+    ctx.restore();
   }
 
   // İmar Çekme Mesafesi ve Yapı Yaklaşma Sınırı Canlı Çizimi
   drawSetbackPreview(ctx) {
     if (!this.setbackPreview) return;
     const sp = this.setbackPreview;
-    if (!sp.points || sp.points.length < 3) return;
+    const origPts = sp.origPoints || sp.originalPoints;
+    const pts = sp.points || sp.setbackPoints;
+    if ((!origPts || origPts.length < 3) && (!pts || pts.length < 3)) return;
 
+    const isPickStage = (sp.stage === 'pick');
     ctx.save();
 
     // 1. Orijinal Parsel Kenarlarını Çekme Türüne Göre Renkli Vurgula
-    if (sp.origPoints && sp.edgeTypes) {
-      const origPts = sp.origPoints;
+    if (origPts && origPts.length >= 3) {
+      // Seçim aşamasında parselin içine hafif bir dolgu ver ki haritada net seçilsin
+      if (isPickStage) {
+        ctx.beginPath();
+        ctx.moveTo(this.sx(origPts[0].x, origPts[0].y), this.sy(origPts[0].x, origPts[0].y));
+        for (let i = 1; i < origPts.length; i++) {
+          ctx.lineTo(this.sx(origPts[i].x, origPts[i].y), this.sy(origPts[i].x, origPts[i].y));
+        }
+        ctx.closePath();
+        ctx.fillStyle = "rgba(15, 23, 42, 0.14)";
+        ctx.fill();
+      }
+
       for (let i = 0; i < origPts.length; i++) {
         const a = origPts[i];
         const b = origPts[(i + 1) % origPts.length];
-        const type = (sp.edgeTypes && sp.edgeTypes[i]) ? sp.edgeTypes[i] : 'komsu';
-        const dist = (sp.distances && sp.distances[i] !== undefined) ? sp.distances[i] : 3.0;
+        const type = (sp.edgeTypes && sp.edgeTypes[i]) ? sp.edgeTypes[i] : 'none';
+        const dist = (sp.distances && sp.distances[i] !== undefined) ? sp.distances[i] : 0;
+        const isHovered = (this.setbackHoveredEdge === i);
 
-        const isRoad = (type === 'yol' || type === 'on');
-        ctx.strokeStyle = isRoad ? "#0284c7" : "#f59e0b"; // Mavi (Yol) veya Kehribar (Komşu)
-        ctx.lineWidth = 4;
+        const isRoad = (type === 'road' || type === 'yol' || type === 'on');
+        const isRear = (type === 'rear' || type === 'arka');
+        const isSide = (type === 'side' || type === 'komsu' || type === 'yan');
+        const isCustom = (type === 'custom');
+        const isNone = (!isRoad && !isRear && !isSide && !isCustom);
+
+        const ax = this.sx(a.x, a.y);
+        const ay = this.sy(a.x, a.y);
+        const bx = this.sx(b.x, b.y);
+        const by = this.sy(b.x, b.y);
+
+        const strokeColor = isRoad ? "#0284c7" : (isRear ? "#10b981" : (isSide ? "#f59e0b" : (isCustom ? "#8b5cf6" : "#64748b")));
+
+        // Hover parıltısı
+        if (isHovered) {
+          ctx.save();
+          ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+          ctx.lineWidth = 10;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.moveTo(ax, ay);
+          ctx.lineTo(bx, by);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = isHovered ? 6 : (isNone ? 3 : 4.5);
+        ctx.lineCap = "round";
+        if (isNone) ctx.setLineDash([7, 5]);
         ctx.beginPath();
-        ctx.moveTo(this.sx(a.x, a.y), this.sy(a.y, a.y));
-        ctx.lineTo(this.sx(b.x, b.y), this.sy(b.y, b.y));
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
         ctx.stroke();
+        ctx.setLineDash([]);
 
-        // Kenar Orta Noktasına Çekme Türü ve Mesafe Rozeti
-        const mx = this.sx((a.x + b.x) / 2, (a.y + b.y) / 2);
-        const my = this.sy((a.x + b.x) / 2, (a.y + b.y) / 2);
-        const label = `${isRoad ? '🚗 YOL' : '🏠 KOMŞU'}: ${dist.toFixed(2)}m`;
+        // Kenar Orta Noktasına Cephe Türü (ve 2. adımda Mesafe) Rozeti
+        const mx = (ax + bx) / 2;
+        const my = (ay + by) / 2;
+        let label = '';
+        if (isPickStage) {
+          if (isRoad) label = `${i + 1}: 🛣️ YOL`;
+          else if (isRear) label = `${i + 1}: 🌳 ARKA`;
+          else if (isSide) label = `${i + 1}: 🏡 KOMŞU`;
+          else if (isCustom) label = `${i + 1}: ⚙️ ÖZEL`;
+          else label = `${i + 1}: Seç (Tıkla)`;
+        } else {
+          if (isRoad) label = `🛣️ YOL: ${dist.toFixed(1)}m`;
+          else if (isRear) label = `🌳 ARKA: ${dist.toFixed(1)}m`;
+          else if (isCustom) label = `⚙️ ÖZEL: ${dist.toFixed(1)}m`;
+          else label = `🏡 KOMŞU: ${dist.toFixed(1)}m`;
+        }
 
-        ctx.font = "bold 10px 'Segoe UI', Arial, sans-serif";
+        ctx.font = isHovered ? "bold 11px 'Segoe UI', Arial, sans-serif" : "bold 10px 'Segoe UI', Arial, sans-serif";
         const tm = ctx.measureText(label);
-        const tw = tm.width + 10;
-        ctx.fillStyle = isRoad ? "rgba(2, 132, 199, 0.92)" : "rgba(217, 119, 6, 0.92)";
-        ctx.fillRect(mx - tw / 2, my - 10, tw, 20);
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 1;
-        ctx.strokeRect(mx - tw / 2, my - 10, tw, 20);
+        const tw = tm.width + 12;
+        const th = isHovered ? 22 : 20;
+        ctx.fillStyle = isRoad
+          ? "rgba(2, 132, 199, 0.94)"
+          : (isRear ? "rgba(16, 185, 129, 0.94)" : (isSide ? "rgba(217, 119, 6, 0.94)" : (isCustom ? "rgba(124, 58, 237, 0.94)" : "rgba(51, 65, 85, 0.90)")));
+        ctx.fillRect(mx - tw / 2, my - th / 2, tw, th);
+        ctx.strokeStyle = isHovered ? "#fef08a" : "#ffffff";
+        ctx.lineWidth = isHovered ? 2 : 1;
+        ctx.strokeRect(mx - tw / 2, my - th / 2, tw, th);
         ctx.fillStyle = "#ffffff";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(label, mx, my);
       }
+
+      // Orijinal Parsel Köşe Etiketleri (P1, P2, ...)
+      for (let i = 0; i < origPts.length; i++) {
+        const p = origPts[i];
+        const px = this.sx(p.x, p.y);
+        const py = this.sy(p.x, p.y);
+        ctx.fillStyle = "#0f172a";
+        ctx.beginPath();
+        ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.font = "bold 10px monospace";
+        const ptTag = `P${i + 1}`;
+        const tw = ctx.measureText(ptTag).width + 6;
+        ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
+        ctx.fillRect(px + 6, py - 18, tw, 14);
+        ctx.fillStyle = "#f8fafc";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(ptTag, px + 9, py - 11);
+      }
     }
 
-    // 2. Yapı Yaklaşma Sınırı (Oturum Poligonu)
-    const pts = sp.points;
+    // 2. Yapı Yaklaşma Sınırı (Oturum Poligonu) - sadece hesaplandığında çizilir
+    if (!pts || pts.length < 3) {
+      ctx.restore();
+      return;
+    }
+
     ctx.beginPath();
     ctx.moveTo(this.sx(pts[0].x, pts[0].y), this.sy(pts[0].x, pts[0].y));
     for (let i = 1; i < pts.length; i++) {
@@ -3132,9 +6791,9 @@ export class CadView {
       const b = pts[(i + 1) % pts.length];
       const d = Math.hypot(b.x - a.x, b.y - a.y);
       const ax = this.sx(a.x, a.y);
-      const ay = this.sy(a.y, a.y);
+      const ay = this.sy(a.x, a.y);
       const bx = this.sx(b.x, b.y);
-      const by = this.sy(b.y, b.y);
+      const by = this.sy(b.x, b.y);
       const mx = (ax + bx) / 2.0;
       const my = (ay + by) / 2.0;
       const angle = Math.atan2(by - ay, bx - ax);
@@ -3143,19 +6802,84 @@ export class CadView {
       }
     }
 
+    // 2B. TAKS Hesabına Göre Yerleştirilen Bina Oturumu (Yapı Yaklaşma Sınırı İçinde)
+    const bPts = sp.buildingPoints;
+    const bInfo = sp.buildingInfo;
+    if (bPts && bPts.length >= 3) {
+      ctx.save();
+      const bPath = new Path2D();
+      bPath.moveTo(this.sx(bPts[0].x, bPts[0].y), this.sy(bPts[0].x, bPts[0].y));
+      for (let i = 1; i < bPts.length; i++) {
+        bPath.lineTo(this.sx(bPts[i].x, bPts[i].y), this.sy(bPts[i].x, bPts[i].y));
+      }
+      bPath.closePath();
+
+      // Mimari mavi yarı saydam dolgu + sadece bina içi kırpılmış diyagonal tarama
+      ctx.fillStyle = "rgba(37, 99, 235, 0.30)";
+      ctx.fill(bPath);
+
+      ctx.save();
+      ctx.clip(bPath);
+      ctx.strokeStyle = "rgba(37, 99, 235, 0.35)";
+      ctx.lineWidth = 1;
+      let bMinSx = Infinity, bMaxSx = -Infinity, bMinSy = Infinity, bMaxSy = -Infinity;
+      for (const p of bPts) {
+        const px = this.sx(p.x, p.y), py = this.sy(p.x, p.y);
+        if (px < bMinSx) bMinSx = px;
+        if (px > bMaxSx) bMaxSx = px;
+        if (py < bMinSy) bMinSy = py;
+        if (py > bMaxSy) bMaxSy = py;
+      }
+      const bSpan = Math.min(4000, Math.max(bMaxSx - bMinSx, bMaxSy - bMinSy));
+      const hatchPath = new Path2D();
+      for (let d = -bSpan; d <= bSpan * 2; d += 12) {
+        hatchPath.moveTo(bMinSx + d, bMinSy);
+        hatchPath.lineTo(bMinSx + d - bSpan, bMinSy + bSpan);
+      }
+      ctx.stroke(hatchPath);
+      ctx.restore();
+
+      // Bina dış konturu (ayrı Path2D ile çizildiği için tarama asla dışarı taşmaz)
+      ctx.strokeStyle = "#1d4ed8";
+      ctx.lineWidth = 2.6;
+      ctx.stroke(bPath);
+
+      // Bina kenar ölçüleri (En × Boy)
+      for (let i = 0; i < bPts.length; i++) {
+        const a = bPts[i];
+        const b = bPts[(i + 1) % bPts.length];
+        const d = Math.hypot(b.x - a.x, b.y - a.y);
+        if (d > 0.3) {
+          const ax = this.sx(a.x, a.y), ay = this.sy(a.x, a.y);
+          const bx = this.sx(b.x, b.y), by = this.sy(b.x, b.y);
+          const mx = (ax + bx) / 2, my = (ay + by) / 2;
+          const angle = Math.atan2(by - ay, bx - ax);
+          this.drawEdgeLabelBadge(ctx, mx, my, d, angle, 12);
+        }
+      }
+      ctx.restore();
+    }
+
     // 3. Merkezde Bina Taban Alanı & TAKS Rozeti
-    if (pts.length >= 3) {
+    const badgePoly = (bPts && bPts.length >= 3) ? bPts : pts;
+    if (badgePoly.length >= 3) {
       let cx = 0, cy = 0;
-      pts.forEach(p => { cx += p.x; cy += p.y; });
-      cx /= pts.length;
-      cy /= pts.length;
+      badgePoly.forEach(p => { cx += p.x; cy += p.y; });
+      cx /= badgePoly.length;
+      cy /= badgePoly.length;
 
       const scx = this.sx(cx, cy);
       const scy = this.sy(cx, cy);
 
-      const title = "🏗️ YAPI TABAN ALANI";
-      const line1 = `TABAN ALANI: ${sp.newArea.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} m²`;
-      const line2 = `TAKS: %${sp.taks.toFixed(1)} • ÇEVRE: ${sp.perimeter.toFixed(2)} m`;
+      const hasBuilding = (bPts && bPts.length >= 3 && bInfo);
+      const newArea = hasBuilding ? bInfo.area : ((sp.newArea !== undefined) ? sp.newArea : this.calcArea(pts));
+      const taksVal = hasBuilding ? bInfo.taksPercent : ((sp.taks !== undefined) ? sp.taks : (sp.taksRatio !== undefined ? sp.taksRatio : 0));
+      const perimVal = hasBuilding ? bInfo.perimeter : ((sp.perimeter !== undefined) ? sp.perimeter : this.calcLength(pts, true));
+
+      const title = hasBuilding ? "🏢 BİNA OTURUMU (TAKS)" : "🏗️ YAPI YAKLAŞMA ALANI";
+      const dimPart = (hasBuilding && bInfo.width && bInfo.depth) ? ` (${bInfo.width.toFixed(2)}×${bInfo.depth.toFixed(2)} m)` : '';
+      const line1 = `TABAN: ${newArea.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} m²${dimPart}`;
+      const line2 = `TAKS: ${(taksVal / 100).toFixed(2)} (%${taksVal.toFixed(1)}) • ÇEVRE: ${perimVal.toFixed(2)} m`;
 
       ctx.font = "bold 11px 'Segoe UI', Arial, sans-serif";
       const w0 = ctx.measureText(title).width;
@@ -3171,13 +6895,13 @@ export class CadView {
 
       ctx.fillStyle = "rgba(15, 23, 42, 0.94)";
       ctx.fillRect(boxX, boxY, boxW, boxH);
-      ctx.strokeStyle = "#e11d48";
-      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = hasBuilding ? "#3b82f6" : "#e11d48";
+      ctx.lineWidth = 1.8;
       ctx.strokeRect(boxX, boxY, boxW, boxH);
 
       // Üst Başlık
       ctx.font = "bold 10px 'Segoe UI', Arial, sans-serif";
-      ctx.fillStyle = "#fb7185";
+      ctx.fillStyle = hasBuilding ? "#60a5fa" : "#fb7185";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(title, scx, boxY + 12);
@@ -3897,7 +7621,7 @@ export class CadView {
         const bx = this.sx(pts[1].x, pts[1].y);
         const by = this.sy(pts[1].x, pts[1].y);
         const cx = this.sx(pts[2].x, pts[2].y);
-        const cy = this.sy(pts[2].y, pts[2].y);
+        const cy = this.sy(pts[2].x, pts[2].y);
 
         ctx.strokeStyle = "#ea580c";
         ctx.lineWidth = 2.5;
@@ -4174,12 +7898,18 @@ export class CadView {
       const rect = this.canvas.getBoundingClientRect();
       const fx = e.clientX - rect.left;
       const fy = e.clientY - rect.top;
-      const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
+      // Fare tekerleği ve hassas touchpad kaydırması için yumuşak normalize zoom çarpanı
+      const delta = Math.max(-180, Math.min(180, e.deltaY));
+      const factor = Math.pow(1.0022, -delta);
       this.zoomAt(fx, fy, factor);
     }, { passive: false });
 
     // Mouse Down
     this.canvas.addEventListener('mousedown', (e) => {
+      if (this.cameraAnimId) {
+        cancelAnimationFrame(this.cameraAnimId);
+        this.cameraAnimId = null;
+      }
       const rect = this.canvas.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
@@ -4206,6 +7936,13 @@ export class CadView {
       if (this.boxSelect) {
         this.boxSelectStart = this.worldAt(px, py);
         this.boxSelectNow = this.boxSelectStart;
+        this.requestRender();
+        return;
+      }
+
+      if (this.printWindow) {
+        this.printWindowStart = this.worldAt(px, py);
+        this.printWindowNow = this.printWindowStart;
         this.requestRender();
         return;
       }
@@ -4271,6 +8008,12 @@ export class CadView {
         return;
       }
 
+      if (this.printWindow && this.printWindowStart) {
+        this.printWindowNow = wp;
+        this.requestRender();
+        return;
+      }
+
       // Ölçüm Tutamacı Sürükleniyorsa (Köşe Taşıma)
       if (this.draggedMeasureGrip) {
         const snapped = this.snapPoint(px, py);
@@ -4294,6 +8037,16 @@ export class CadView {
         }
       } else {
         let shouldRender = false;
+
+        // İmar Çekme Modunda Haritadan Cephe Hover Algılama
+        if (this.setbackPreview && this.onSetbackEdgeClick) {
+          const hEdge = this.findSetbackEdgeAt(px, py);
+          if (hEdge !== this.setbackHoveredEdge) {
+            this.setbackHoveredEdge = hEdge;
+            this.canvas.style.cursor = (hEdge >= 0) ? "pointer" : "grab";
+            shouldRender = true;
+          }
+        }
 
         // Ölçüm Tutamacı Hover Algılama (İmleç Değişimi & Görsel Vurgu)
         if ((this.queryMode === this.QueryMode.FREE_AREA || this.queryMode === this.QueryMode.POLYLINE) && this.measurePts.length >= 2) {
@@ -4427,6 +8180,30 @@ export class CadView {
         return;
       }
 
+      if (this.printWindow && this.printWindowStart) {
+        const a = this.printWindowStart;
+        const b = this.worldAt(px, py);
+        const minX = Math.min(a.x, b.x);
+        const maxX = Math.max(a.x, b.x);
+        const minY = Math.min(a.y, b.y);
+        const maxY = Math.max(a.y, b.y);
+        const cb = this.onPrintWindowSelected;
+
+        this.printWindow = false;
+        this.printWindowStart = null;
+        this.printWindowNow = null;
+        this.onPrintWindowSelected = null;
+        this.updateCursor();
+        this.requestRender();
+
+        if (Math.abs(maxX - minX) > 0.05 && Math.abs(maxY - minY) > 0.05 && typeof cb === "function") {
+          cb({ minX, maxX, minY, maxY });
+        } else if (this.onMeasureInfo) {
+          this.onMeasureInfo("A4 çıktı penceresi çok küçük — lütfen haritada sürükleyerek bir alan seçin.");
+        }
+        return;
+      }
+
       if (this.isDragging) {
         if (!this.hasMoved) {
           this.handleClick(px, py);
@@ -4475,6 +8252,12 @@ export class CadView {
       if (this.boxSelect) {
         e.preventDefault();
         this.cancelBoxSelect();
+        return;
+      }
+      if (this.printWindow) {
+        e.preventDefault();
+        this.cancelPrintWindow();
+        if (this.onMeasureInfo) this.onMeasureInfo("A4 çıktı pencere seçimi iptal edildi");
         return;
       }
       // Ölçüm modunda sağ tık: Kırık hat veya serbest alanda ölçümü bitirme (CAD standardı)
@@ -4629,7 +8412,36 @@ export class CadView {
   }
 
   handleClick(px, py) {
-    if (this.queryMode === this.QueryMode.LENGTH_LABEL) {
+    // İmar Çekme Mesafesi modunda haritadan kenar seçimi önceliklidir
+    if (this.setbackPreview && this.onSetbackEdgeClick) {
+      const edgeIdx = this.findSetbackEdgeAt(px, py);
+      if (edgeIdx >= 0) {
+        this.onSetbackEdgeClick(edgeIdx);
+        return;
+      }
+    }
+
+    if (this.queryMode === this.QueryMode.TKGM_PICK) {
+      const w = this.worldAt(px, py);
+      const wgs = this.toWgs84(w.x, w.y);
+      if (!wgs || !Number.isFinite(wgs.lat) || !Number.isFinite(wgs.lon)) {
+        if (this.onMeasureInfo) {
+          this.onMeasureInfo("⚠ Coğrafi projeksiyon bulunamadı! GIS & Uydu menüsünden ITRF/ED50 dilimi seçin.");
+        }
+        return;
+      }
+      this.activeBeacon = {
+        x: w.x,
+        y: w.y,
+        label: "Parsel aranıyor...",
+        startTime: performance.now(),
+        duration: 5000
+      };
+      this.requestRender();
+      if (typeof this.onTkgmMapClick === "function") {
+        this.onTkgmMapClick({ worldX: w.x, worldY: w.y, lat: wgs.lat, lon: wgs.lon, px, py });
+      }
+    } else if (this.queryMode === this.QueryMode.LENGTH_LABEL) {
       this.lengthLabelTap(px, py);
     } else if (this.queryMode === this.QueryMode.POINT_CAPTURE) {
       this.capturePoint(px, py);
@@ -4695,17 +8507,19 @@ export class CadView {
   capturePoint(px, py) {
     const p = this.snapPoint(px, py);
     const kind = this.snapHit ? this.snapHit.kind : "SERBEST";
-    this.savedPoints.push({ x: p.x, y: p.y });
+    const name = `N${this.getNextGeneratedPointNumber("N")}`;
+    this.savedPoints.push({ x: p.x, y: p.y, z: p.z || 0, name, note: kind });
     this.requestRender();
+    this.notifySavedPointsChanged();
     if (this.onMeasureInfo) {
-      this.onMeasureInfo(`N${this.savedPoints.length} • ${kind} • Y ${p.y.toFixed(3)} • X ${p.x.toFixed(3)}`);
+      this.onMeasureInfo(`${name} • ${kind} • Y (Sağa): ${p.x.toFixed(3)} • X (Yukarı): ${p.y.toFixed(3)}`);
     }
   }
 
   measureTap(px, py) {
     const p = this.snapPoint(px, py);
     if (this.queryMode === this.QueryMode.COORDINATE) {
-      if (this.onMeasureInfo) this.onMeasureInfo(`X ${p.x.toFixed(3)} • Y ${p.y.toFixed(3)}`);
+      if (this.onMeasureInfo) this.onMeasureInfo(`Y (Sağa): ${p.x.toFixed(3)} • X (Yukarı): ${p.y.toFixed(3)}`);
     } else if (this.queryMode === this.QueryMode.DISTANCE) {
       if (this.measurePts.length >= 2) this.measurePts = [];
       this.measureFinished = false;
@@ -4776,7 +8590,8 @@ export class CadView {
       let best = 35.0;
       for (let i = 0; i < localMetas.length; i++) {
         const m = localMetas[i];
-        if (this.hidden.has(m.e.layer) || this.lockedLayers.has(m.e.layer) || !this.visible(m) || m.e.kind === "Text" || !m.e.points || m.e.points.length < 2) continue;
+        const hasLinear = (m.e.points && m.e.points.length >= 2) || (m.e.kind === "Arc" && m.e.radius > 0) || (m.e.kind === "Circle" && m.e.radius > 0);
+        if (this.hidden.has(m.e.layer) || this.lockedLayers.has(m.e.layer) || !this.visible(m) || m.e.kind === "Text" || !hasLinear) continue;
         const d = this.screenDistanceToEntity(px, py, m.e);
         if (d < best) {
           best = d;
@@ -4784,14 +8599,35 @@ export class CadView {
         }
       }
     } else { // SELECT Mode
-      for (let i = localMetas.length - 1; i >= 0; i--) {
+      // 1) Önce doğrudan çizgi / kırık hat / yay üzerine tıklanmışsa (<= 10 px) onu yakala
+      let bestLineDist = 10.0;
+      for (let i = 0; i < localMetas.length; i++) {
         const m = localMetas[i];
-        if (this.hidden.has(m.e.layer) || this.lockedLayers.has(m.e.layer)) continue;
-        if (this.visible(m) && m.e.kind === "Polygon" && m.e.points.length >= 3 && this.pointInPolygon(px, py, m.e.points)) {
+        if (this.hidden.has(m.e.layer) || this.lockedLayers.has(m.e.layer) || !this.visible(m)) continue;
+        const isOpenLinear = (m.e.kind === "Line" || m.e.kind === "Polyline" || (m.e.kind === "Arc" && m.e.radius > 0));
+        if (!isOpenLinear) continue;
+        const d = this.screenDistanceToEntity(px, py, m.e);
+        if (d < bestLineDist) {
+          bestLineDist = d;
           chosen = m;
-          break;
         }
       }
+      // 2) Doğrudan çizgi yoksa kapalı alan (Poligon / Parsel) içindeyse onu seç
+      if (!chosen) {
+        let bestPolyArea = Infinity;
+        for (let i = localMetas.length - 1; i >= 0; i--) {
+          const m = localMetas[i];
+          if (this.hidden.has(m.e.layer) || this.lockedLayers.has(m.e.layer)) continue;
+          if (this.visible(m) && m.e.kind === "Polygon" && m.e.points.length >= 3 && this.pointInPolygon(px, py, m.e.points)) {
+            const ar = (m.area > 0) ? m.area : Infinity;
+            if (ar < bestPolyArea) {
+              bestPolyArea = ar;
+              chosen = m;
+            }
+          }
+        }
+      }
+      // 3) Hâlâ bulunmadıysa en yakın herhangi bir objeyi seç (40 px yarıçap)
       if (!chosen) {
         let best = 40.0;
         for (let i = 0; i < localMetas.length; i++) {
@@ -4807,20 +8643,32 @@ export class CadView {
     }
 
     this.selected = chosen ? chosen.e : null;
+    this.boxSelectedEntities = [];
 
     if (this.onSelectionChanged) {
       if (chosen) {
-        const p = chosen.e.points[0] || { x: 0, y: 0 };
-        const len = (chosen.e.kind === "Polygon") ? chosen.perimeter : ((chosen.e.kind === "Circle") ? 2 * Math.PI * chosen.e.radius : this.calcLength(chosen.e.points, false));
+        const e = chosen.e;
+        const ep = this.getEntityEndpoints(e);
+        const p = (ep && ep.start) ? ep.start : (e.points[0] || { x: 0, y: 0 });
+        const len = (e.kind === "Polygon")
+          ? chosen.perimeter
+          : ((e.kind === "Circle")
+            ? 2 * Math.PI * (e.radius || 0)
+            : (ep ? ep.length : this.calcLength(e.points, false)));
         this.onSelectionChanged({
-          kind: chosen.e.kind,
-          layer: chosen.e.layer,
-          layerName: this.layerName(chosen.e.layer),
-          layerColor: this.color(chosen.e.layer),
-          pointsCount: chosen.e.points ? chosen.e.points.length : 1,
-          text: chosen.e.text || '',
+          entity: e,
+          kind: e.kind,
+          layer: e.layer,
+          layerName: this.layerName(e.layer),
+          layerColor: this.color(e.layer),
+          pointsCount: e.points ? e.points.length : 1,
+          text: e.text || '',
           x: p.x,
           y: p.y,
+          isOpenLine: !!(ep && ep.isOpenLine),
+          startPoint: ep ? ep.start : null,
+          endPoint: ep ? ep.end : null,
+          azimuthGon: ep ? ep.azimuthGon : null,
           area: chosen.area,
           perimeter: chosen.perimeter,
           length: len,

@@ -213,6 +213,8 @@ export function exportEntitiesToCsv(entities, layers = []) {
   const rows = [];
   rows.push(["SIRA_NO", "TABAKA", "GEOMETRI_TIPI", "NOKTA_ADI", "Y_SAGA_EASTING", "X_YUKARI_NORTHING", "Z_KOT"].join(";"));
 
+  const csvCell = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+
   let rowNum = 1;
   for (let i = 0; i < entities.length; i++) {
     const e = entities[i];
@@ -224,9 +226,9 @@ export function exportEntitiesToCsv(entities, layers = []) {
       const ptName = e.text ? `${e.text}_${j + 1}` : `N_${rowNum}`;
       rows.push([
         rowNum++,
-        `"${layerName}"`,
+        csvCell(layerName),
         e.kind,
-        `"${ptName}"`,
+        csvCell(ptName),
         p.x.toFixed(3).replace(".", ","),
         p.y.toFixed(3).replace(".", ","),
         (p.z || 0).toFixed(3).replace(".", ",")

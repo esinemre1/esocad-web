@@ -15,7 +15,8 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
-  '.svg': 'image/svg+xml',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.esobin': 'application/octet-stream',
   '.ico': 'image/x-icon',
   '.xml': 'application/xml; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
@@ -23,37 +24,32 @@ const MIME_TYPES = {
 };
 
 const BASE_TKGM = 'https://cbsapi.tkgm.gov.tr/megsiswebapi.v3/api';
-const httpsAgent = new https.Agent({ rejectUnauthorized: false });
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const httpsAgent = new https.Agent({ rejectUnauthorized: process.env.TKGM_STRICT_TLS === '1' });
 
-// Güvenlik: Özel / Dahili Ağ IP'leri ve SSRF Önleme Fonksiyonu
-function isPrivateHost(hostname) {
-  if (!hostname) return true;
-  const host = hostname.toLowerCase().trim();
-
-  // Localhost ve metadata adresleri
-  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0' || host === '169.254.169.254') {
-    return true;
-  }
-
-  // IPv4 Özel Blokları (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8)
-  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4Match) {
-    const p0 = parseInt(ipv4Match[1], 10);
-    const p1 = parseInt(ipv4Match[2], 10);
-    if (p0 === 10 || p0 === 127) return true;
-    if (p0 === 172 && (p1 >= 16 && p1 <= 31)) return true;
-    if (p0 === 192 && p1 === 168) return true;
-    if (p0 === 169 && p1 === 254) return true;
-    if (p0 === 0) return true;
-  }
-
-  // .local, .internal, .lan uzantılı iç alan adları
-  if (host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan') || host.endsWith('.corp')) {
-    return true;
-  }
-
-  return false;
-}
+// Güvenlik: Yalnızca izin verilen istemci dosyaları servis edilir (.git, server.js, .NCZ vb. dışarıya kapalı)
+const PUBLIC_FILES = new Set([
+  'index.html',
+  'style.css',
+  'app.js',
+  'CadView.js',
+  'NczScanner.js',
+  'DxfExporter.js',
+  'DxfKmlParser.js',
+  'proj4.js',
+  'manifest.json',
+  'icon.svg',
+  'og-image.png',
+  'apple-touch-icon.png',
+  'imar_cihanbeyli.svg',
+  'imar_cihanbeyli.esobin',
+  'imar_kandil.svg',
+  'imar_kandil.esobin',
+  'imar_yapali.svg',
+  'imar_yapali.esobin',
+  'robots.txt',
+  'sitemap.xml'
+]);
 
 // Güvenlik: Hafif Bellek İçi Hız Sınırlayıcı (Rate Limiter - DoS Engelleme)
 const ipRequestCounters = new Map();
@@ -124,13 +120,20 @@ const server = http.createServer((req, res) => {
   // Standart HTTP Güvenlik Başlıklarını Ekle
   setSecurityHeaders(res);
 
-  // İstemci IP Adresi Tespiti ve Hız Sınırlaması (DDoS & Abuse Koruması)
-  const clientIp = req.headers['x-forwarded-for'] 
-    ? req.headers['x-forwarded-for'].split(',')[0].trim() 
+  // İstemci IP Adresi Tespiti (Yalnızca TRUST_PROXY=1 ise X-Forwarded-For dikkate alınır)
+  const clientIp = (TRUST_PROXY && req.headers['x-forwarded-for'])
+    ? String(req.headers['x-forwarded-for']).split(',')[0].trim()
     : (req.socket.remoteAddress || 'unknown');
 
-  // Normalize URL
-  const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  // Normalize URL (Hatalı/bozuk isteklerde sunucu çökmesini önle)
+  let reqUrl;
+  try {
+    reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('400 Geçersiz İstek');
+    return;
+  }
   let pathname = reqUrl.pathname;
 
   // --- TKGM MEGSİS API PROXY ---
@@ -176,6 +179,19 @@ const server = http.createServer((req, res) => {
         }
         target = `${BASE_TKGM}/parsel/${mahalleId}/${ada}/${parsel}`;
       }
+    } else if (sub.startsWith('koordinat/')) {
+      const parts = sub.split('/');
+      // /koordinat/{lat}/{lon}
+      if (parts.length >= 3) {
+        const lat = parseFloat(parts[1]);
+        const lon = parseFloat(parts[2]);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < 34 || lat > 44 || lon < 24 || lon > 47) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Koordinat Türkiye sınırları dışında veya geçersiz' }));
+          return;
+        }
+        target = `${BASE_TKGM}/parsel/${lat.toFixed(7)}/${lon.toFixed(7)}/`;
+      }
     }
 
     if (target) {
@@ -190,11 +206,33 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/') pathname = '/index.html';
 
-  const filePath = path.join(__dirname, pathname);
+  // Yalnızca GET/HEAD istekleri ve izinli istemci dosyaları servis edilir
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('405 İzin Verilmeyen Yöntem');
+    return;
+  }
 
-  // Security check to ensure requested file is inside __dirname
-  if (!filePath.startsWith(__dirname)) {
-    res.writeHead(403, { 'Content-Type': 'text/plain' });
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('400 Geçersiz Yol');
+    return;
+  }
+
+  const requestedName = decodedPath.replace(/^\/+/, '');
+  if (!PUBLIC_FILES.has(requestedName)) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 Bulunamadı');
+    return;
+  }
+
+  const filePath = path.resolve(__dirname, requestedName);
+  const relPath = path.relative(__dirname, filePath);
+  if (relPath.startsWith('..') || path.isAbsolute(relPath)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('403 Forbidden');
     return;
   }
@@ -214,7 +252,18 @@ const server = http.createServer((req, res) => {
       'Cache-Control': 'no-cache, no-store, must-revalidate'
     });
 
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+
     const stream = fs.createReadStream(filePath);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      }
+      res.end();
+    });
     stream.pipe(res);
   });
 });
