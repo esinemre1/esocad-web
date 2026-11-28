@@ -1384,65 +1384,137 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 380px;
+  max-height: 440px;
   overflow-y: auto;
+}
+
+.parcel-panel .saved-parcels-list {
+  max-height: none;
+  flex: 1;
 }
 
 .saved-parcel-item {
   background: #f8fafc;
   border: 1px solid #e2e8f0;
-  padding: 10px 12px;
+  border-radius: 7px;
+  padding: 9px 11px;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
   transition: all 0.15s ease;
 }
 
 .saved-parcel-item:hover {
   border-color: var(--accent-500);
-  background: var(--accent-100);
+  background: var(--accent-50);
 }
 
 .saved-parcel-main {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  flex: 1;
+  gap: 5px;
+  width: 100%;
   min-width: 0;
+  cursor: pointer;
 }
 
 .saved-parcel-title {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 800;
-  color: var(--accent-600);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: #0f172a;
+  line-height: 1.38;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.saved-parcel-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.saved-parcel-ada-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--accent-100);
+  border: 1px solid var(--accent-200);
+  color: var(--accent-700);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.saved-parcel-area-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  color: #0f172a;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.saved-parcel-src-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #dcfce7;
+  border: 1px solid #bbf7d0;
+  color: #15803d;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.saved-parcel-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed #e2e8f0;
 }
 
 .saved-parcel-details {
   font-size: 11px;
-  color: #64748b;
+  color: #475569;
+  line-height: 1.35;
+  white-space: normal;
+  word-break: break-word;
+  flex: 1 1 130px;
+  min-width: 0;
 }
 
 .saved-parcel-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .sp-btn {
   background: #ffffff;
   border: 1px solid #cbd5e1;
   color: #334155;
-  padding: 4px 8px;
+  padding: 3px 8px;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  line-height: 1.3;
   transition: all 0.15s ease;
 }
 

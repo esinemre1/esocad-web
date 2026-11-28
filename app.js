@@ -3259,6 +3259,13 @@ if (btnResDrawLabels) {
   };
 }
 
+function formatSavedParcelLocation(p) {
+  const parts = [p.ilAd, p.ilceAd, p.mahalleAd]
+    .map(v => (v == null ? '' : String(v).trim()))
+    .filter(v => v && v !== '-');
+  return parts.length > 0 ? parts.join(' / ') : 'Konum Bilgisi Yok';
+}
+
 // Kayıtlı Parseller Sekmesini Doldurma
 function renderSavedParcelsInPanel(filterText = '') {
   if (!savedParcelsList) return;
@@ -3282,14 +3289,19 @@ function renderSavedParcelsInPanel(filterText = '') {
 
     const main = document.createElement('div');
     main.className = 'saved-parcel-main';
-    const safeTitle = `${escapeHtml(p.ilceAd)} / ${escapeHtml(p.mahalleAd)} • Ada ${escapeHtml(p.adaNo)} Parsel ${escapeHtml(p.parselNo)}`;
+    const fullLoc = formatSavedParcelLocation(p);
+    const adaText = `Ada ${escapeHtml(p.adaNo ?? '-')} / Parsel ${escapeHtml(p.parselNo ?? '-')}`;
+    const alanText = `${escapeHtml(p.alan || '-')} m²`;
     const srcTag = p.source === 'Tıkla Parsel'
-      ? `<span style="display:inline-block;margin-left:5px;padding:1px 5px;border-radius:4px;background:#dcfce7;color:#15803d;font-size:9.5px;font-weight:700;vertical-align:middle;">Tıkla</span>`
+      ? `<span class="saved-parcel-src-tag">Tıkla</span>`
       : '';
-    const safeDetails = `Alan: <b>${escapeHtml(p.alan)} m²</b> • ${escapeHtml(p.nitelik || 'Nitelik Yok')} • <span style="color: #64748b;">${escapeHtml(p.date || '')}</span>`;
     main.innerHTML = `
-      <div class="saved-parcel-title">${safeTitle}${srcTag}</div>
-      <div class="saved-parcel-details">${safeDetails}</div>
+      <div class="saved-parcel-title" title="${escapeHtml(fullLoc)}">${escapeHtml(fullLoc)}</div>
+      <div class="saved-parcel-meta-row">
+        <span class="saved-parcel-ada-badge">${adaText}</span>
+        <span class="saved-parcel-area-badge">${alanText}</span>
+        ${srcTag}
+      </div>
     `;
     main.onclick = () => {
       // Tıklandığında canlı görünüme geç ve sonuç kutusuna yükle
@@ -3303,13 +3315,20 @@ function renderSavedParcelsInPanel(filterText = '') {
       cad.zoomToTkgmParcel(p.id);
     };
 
+    const footer = document.createElement('div');
+    footer.className = 'saved-parcel-footer';
+
+    const details = document.createElement('div');
+    details.className = 'saved-parcel-details';
+    details.innerHTML = `${escapeHtml(p.nitelik || 'Nitelik Yok')}${p.date ? ` • <span style="color:#64748b;">${escapeHtml(p.date)}</span>` : ''}`;
+
     const actions = document.createElement('div');
     actions.className = 'saved-parcel-actions';
 
     // Odaklan
     const btnZoom = document.createElement('button');
     btnZoom.className = 'sp-btn';
-    btnZoom.innerHTML = '🎯';
+    btnZoom.innerHTML = '<svg class="cad-ico sm"><use href="#ico-target"/></svg><span>Odaklan</span>';
     btnZoom.title = 'Haritada Odaklan';
     btnZoom.onclick = (e) => {
       e.stopPropagation();
@@ -3326,7 +3345,7 @@ function renderSavedParcelsInPanel(filterText = '') {
     // DXF İndir
     const btnDxf = document.createElement('button');
     btnDxf.className = 'sp-btn';
-    btnDxf.innerHTML = '💾 DXF';
+    btnDxf.innerHTML = '<svg class="cad-ico sm"><use href="#ico-download"/></svg><span>DXF</span>';
     btnDxf.title = 'DXF İndir';
     btnDxf.onclick = (e) => {
       e.stopPropagation();
@@ -3336,7 +3355,7 @@ function renderSavedParcelsInPanel(filterText = '') {
     // Sil
     const btnDel = document.createElement('button');
     btnDel.className = 'sp-btn danger';
-    btnDel.innerHTML = '✕';
+    btnDel.innerHTML = '<svg class="cad-ico sm"><use href="#ico-x"/></svg>';
     btnDel.title = 'Hafızadan Sil';
     btnDel.onclick = (e) => {
       e.stopPropagation();
@@ -3351,8 +3370,11 @@ function renderSavedParcelsInPanel(filterText = '') {
     actions.appendChild(btnDxf);
     actions.appendChild(btnDel);
 
+    footer.appendChild(details);
+    footer.appendChild(actions);
+
     item.appendChild(main);
-    item.appendChild(actions);
+    item.appendChild(footer);
     savedParcelsList.appendChild(item);
   });
 }
@@ -3526,12 +3548,27 @@ function openSavedParcelsModal() {
 
     const main = document.createElement('div');
     main.className = 'saved-parcel-main';
-    const modalTitleText = `${p.ilAd ? `${escapeHtml(p.ilAd)} / ` : ''}${escapeHtml(p.ilceAd)} / ${escapeHtml(p.mahalleAd)} • Ada ${escapeHtml(p.adaNo)} Parsel ${escapeHtml(p.parselNo)}`;
-    const modalDetailText = `Alan: <b>${escapeHtml(p.alan)} m²</b> • ${escapeHtml(p.nitelik || 'Nitelik Yok')} • ITRF96 (TM${escapeHtml(p.cm || 33)}) • <span style="color: #6e7681;">${escapeHtml(p.date || '')}</span>`;
+    const fullLoc = formatSavedParcelLocation(p);
+    const adaText = `Ada ${escapeHtml(p.adaNo ?? '-')} / Parsel ${escapeHtml(p.parselNo ?? '-')}`;
+    const alanText = `${escapeHtml(p.alan || '-')} m²`;
+    const srcTag = p.source === 'Tıkla Parsel'
+      ? `<span class="saved-parcel-src-tag">Tıkla</span>`
+      : '';
     main.innerHTML = `
-      <div class="saved-parcel-title">${modalTitleText}</div>
-      <div class="saved-parcel-details">${modalDetailText}</div>
+      <div class="saved-parcel-title" title="${escapeHtml(fullLoc)}">${escapeHtml(fullLoc)}</div>
+      <div class="saved-parcel-meta-row">
+        <span class="saved-parcel-ada-badge">${adaText}</span>
+        <span class="saved-parcel-area-badge">${alanText}</span>
+        ${srcTag}
+      </div>
     `;
+
+    const footer = document.createElement('div');
+    footer.className = 'saved-parcel-footer';
+
+    const details = document.createElement('div');
+    details.className = 'saved-parcel-details';
+    details.innerHTML = `${escapeHtml(p.nitelik || 'Nitelik Yok')} • ITRF96 (TM${escapeHtml(p.cm || 33)})${p.date ? ` • <span style="color:#6e7681;">${escapeHtml(p.date)}</span>` : ''}`;
 
     const actions = document.createElement('div');
     actions.className = 'saved-parcel-actions';
@@ -3539,7 +3576,7 @@ function openSavedParcelsModal() {
     // Odaklan (Zoom)
     const btnZoom = document.createElement('button');
     btnZoom.className = 'sp-btn';
-    btnZoom.innerHTML = '🎯 Odaklan';
+    btnZoom.innerHTML = '<svg class="cad-ico sm"><use href="#ico-target"/></svg><span>Odaklan</span>';
     btnZoom.title = 'Haritada bu parsele odaklan ve radar reticle göster';
     btnZoom.onclick = () => {
       closeModal();
@@ -3556,7 +3593,7 @@ function openSavedParcelsModal() {
     // DXF İndir
     const btnDxf = document.createElement('button');
     btnDxf.className = 'sp-btn';
-    btnDxf.innerHTML = '💾 DXF';
+    btnDxf.innerHTML = '<svg class="cad-ico sm"><use href="#ico-download"/></svg><span>DXF</span>';
     btnDxf.title = 'AutoCAD ve CAD uyumlu ITRF DXF dosyası indir';
     btnDxf.onclick = () => {
       downloadParcelDxf(p);
@@ -3566,7 +3603,7 @@ function openSavedParcelsModal() {
     // Sil
     const btnDel = document.createElement('button');
     btnDel.className = 'sp-btn danger';
-    btnDel.innerHTML = '✕';
+    btnDel.innerHTML = '<svg class="cad-ico sm"><use href="#ico-x"/></svg>';
     btnDel.title = 'Bu parseli hafızadan ve haritadan sil';
     btnDel.onclick = (e) => {
       e.stopPropagation();
@@ -3582,8 +3619,13 @@ function openSavedParcelsModal() {
     actions.appendChild(btnDxf);
     actions.appendChild(btnDel);
 
+    footer.appendChild(details);
+    footer.appendChild(actions);
+
+    main.onclick = () => btnZoom.click();
+
     item.appendChild(main);
-    item.appendChild(actions);
+    item.appendChild(footer);
     listDiv.appendChild(item);
   });
 
