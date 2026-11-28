@@ -69,7 +69,7 @@ export class CadView {
     this.maxX = 1;
     this.minY = 0;
     this.maxY = 1;
-    this.maxZoom = 50000;
+    this.maxZoom = 500000;
 
     // View History Stack (Zoom Önceki / Sonraki)
     this.viewHistory = [];
@@ -489,14 +489,29 @@ export class CadView {
   }
 
   animateTo(targetZoom, targetOx, targetOy, duration = 280, callback = null) {
+    if (!Number.isFinite(targetZoom) || !Number.isFinite(targetOx) || !Number.isFinite(targetOy)) {
+      return;
+    }
     if (this.cameraAnimId) {
       cancelAnimationFrame(this.cameraAnimId);
       this.cameraAnimId = null;
     }
 
-    const startZoom = this.zoom;
-    const startOx = this.ox;
-    const startOy = this.oy;
+    const startZoom = Math.max(0.001, Number.isFinite(this.zoom) ? this.zoom : 1.0);
+    const startOx = Number.isFinite(this.ox) ? this.ox : 0;
+    const startOy = Number.isFinite(this.oy) ? this.oy : 0;
+    const base = Math.max(0.000001, this.bs());
+    const projectCx = (this.minX + this.maxX) / 2.0;
+    const projectCy = (this.minY + this.maxY) / 2.0;
+
+    // Ekran merkezinin başlangıç ve hedef dünya koordinatları (logaritmik zoom ile kaymasız uçuş)
+    const startWx = projectCx - startOx / (base * startZoom);
+    const startWy = projectCy + startOy / (base * startZoom);
+    const endWx = projectCx - targetOx / (base * targetZoom);
+    const endWy = projectCy + targetOy / (base * targetZoom);
+    const zoomRatio = Math.max(targetZoom / startZoom, startZoom / targetZoom);
+    const useLogZoom = zoomRatio > 2.2;
+
     const startTime = performance.now();
 
     const step = (now) => {
@@ -505,9 +520,18 @@ export class CadView {
       // easeOutCubic: 1 - pow(1 - t, 3)
       const ease = 1.0 - Math.pow(1.0 - progress, 3);
 
-      this.zoom = startZoom + (targetZoom - startZoom) * ease;
-      this.ox = startOx + (targetOx - startOx) * ease;
-      this.oy = startOy + (targetOy - startOy) * ease;
+      if (useLogZoom) {
+        const curZoom = startZoom * Math.pow(targetZoom / startZoom, ease);
+        const curWx = startWx + (endWx - startWx) * ease;
+        const curWy = startWy + (endWy - startWy) * ease;
+        this.zoom = curZoom;
+        this.ox = -((curWx - projectCx) * base * curZoom);
+        this.oy = ((curWy - projectCy) * base * curZoom);
+      } else {
+        this.zoom = startZoom + (targetZoom - startZoom) * ease;
+        this.ox = startOx + (targetOx - startOx) * ease;
+        this.oy = startOy + (targetOy - startOy) * ease;
+      }
 
       this.navUpdate();
       this.requestRender();
@@ -578,16 +602,56 @@ export class CadView {
   zoomIn() { this.zoomAt(this.width / 2, this.height / 2, 1.45, true); }
   zoomOut() { this.zoomAt(this.width / 2, this.height / 2, 1 / 1.45, true); }
 
+  // Açık sol/sağ yan panelleri hesaba katarak haritanın gerçekten görünür alanını döndürür
+  getVisibleViewportInsets() {
+    let left = 0;
+    let right = 0;
+    if (typeof document !== 'undefined') {
+      const parcelEl = document.getElementById('parcelPanel');
+      if (parcelEl && !parcelEl.classList.contains('hidden')) {
+        const r = parcelEl.getBoundingClientRect();
+        if (r.width > 0 && r.left < 40) left = Math.max(left, r.width);
+      }
+      for (const id of ['layerPanel', 'pointListPanel']) {
+        const el = document.getElementById(id);
+        if (el && !el.classList.contains('hidden')) {
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.right > (window.innerWidth - 40)) {
+            right = Math.max(right, r.width);
+          }
+        }
+      }
+    }
+    const availW = this.width - left - right;
+    // Çok dar ekranda panel tüm ekranı kaplıyorsa kaydırma yapma (paneli çağıran taraf kapatır)
+    if (availW < 220) {
+      return { left: 0, right: 0, availW: Math.max(100, this.width), shiftX: 0 };
+    }
+    return {
+      left,
+      right,
+      availW,
+      shiftX: (left - right) / 2.0
+    };
+  }
+
   zoomToBounds(x0, x1, y0, y1, animate = true) {
-    const w = Math.max(0.001, x1 - x0);
-    const h = Math.max(0.001, y1 - y0);
+    if (!Number.isFinite(x0) || !Number.isFinite(x1) || !Number.isFinite(y0) || !Number.isFinite(y1)) return;
+    const rawW = Math.abs(x1 - x0);
+    const rawH = Math.abs(y1 - y0);
+    // Çok küçük objelerde/parsellerde uyduyu piksel piksel yaklaştırmamak için asgari 12m pencere
+    const w = Math.max(rawW, 0.001);
+    const h = Math.max(rawH, 0.001);
     const base = Math.max(0.000001, this.bs());
-    const targetZoom = Math.min(Math.max(0.01, Math.min((this.width * 0.85) / (w * base), (this.height * 0.85) / (h * base))), this.maxZoom);
+    const inset = this.getVisibleViewportInsets();
+    const fitW = Math.max(120, inset.availW * 0.74);
+    const fitH = Math.max(120, this.height * 0.74);
+    const targetZoom = Math.min(Math.max(0.01, Math.min(fitW / (w * base), fitH / (h * base))), this.maxZoom);
     const cx = (x0 + x1) / 2.0;
     const cy = (y0 + y1) / 2.0;
     const projectCx = (this.minX + this.maxX) / 2.0;
     const projectCy = (this.minY + this.maxY) / 2.0;
-    const targetOx = -((cx - projectCx) * base * targetZoom);
+    const targetOx = -((cx - projectCx) * base * targetZoom) + inset.shiftX;
     const targetOy = ((cy - projectCy) * base * targetZoom);
 
     if (animate) {
@@ -646,16 +710,18 @@ export class CadView {
 
   // Koordinata Git (Zoom to Coordinate with Pulse Beacon Radar)
   zoomToCoordinate(worldX, worldY, zoomFactor = null, label = "Hedef Nokta") {
+    if (!Number.isFinite(worldX) || !Number.isFinite(worldY)) return false;
     const base = Math.max(0.000001, this.bs());
+    const inset = this.getVisibleViewportInsets();
     let targetZoom = zoomFactor;
     if (!targetZoom) {
-      // Makul bir detay seviyesi: ~100m görüş alanı
-      targetZoom = Math.min(this.maxZoom, Math.max(12.0, (this.width / (100 * base))));
+      // Makul bir detay seviyesi: görünür alanda ~85m görüş alanı
+      targetZoom = Math.min(this.maxZoom, Math.max(0.25, (inset.availW / (85 * base))));
     }
 
     const projectCx = (this.minX + this.maxX) / 2.0;
     const projectCy = (this.minY + this.maxY) / 2.0;
-    const targetOx = -((worldX - projectCx) * base * targetZoom);
+    const targetOx = -((worldX - projectCx) * base * targetZoom) + inset.shiftX;
     const targetOy = ((worldY - projectCy) * base * targetZoom);
 
     // Radar Beacon başlat
@@ -5123,18 +5189,18 @@ export class CadView {
       tkgmId: parcelId
     });
 
-    // Odaklanma kapalıysa mevcut kamera merkezini ve ölçeğini sıfır kayma ile koru
-    const prevCenter = !focus ? this.worldAt(this.width / 2.0, this.height / 2.0) : null;
-    const prevPxPerMeter = !focus ? (this.bs() * this.zoom) : null;
+    // Spatial index sınırları değişmeden önceki gerçek dünya kamerasını sakla (odaklanırken zıplamayı önler)
+    const prevCenter = this.worldAt(this.width / 2.0, this.height / 2.0);
+    const prevPxPerMeter = this.bs() * this.zoom;
 
     // Spatial Grid ve Meta İndeksini Yeniden Oluştur
     this.rebuildSpatialIndex();
 
-    if (!focus && prevCenter && prevPxPerMeter > 0) {
+    if (prevCenter && prevPxPerMeter > 0) {
       const newBs = Math.max(1e-9, this.bs());
       const newCx = (this.minX + this.maxX) / 2.0;
       const newCy = (this.minY + this.maxY) / 2.0;
-      this.zoom = Math.max(0.05, Math.min(this.maxZoom, prevPxPerMeter / newBs));
+      this.zoom = Math.max(0.01, Math.min(this.maxZoom, prevPxPerMeter / newBs));
       this.ox = -((prevCenter.x - newCx) * prevPxPerMeter);
       this.oy = ((prevCenter.y - newCy) * prevPxPerMeter);
     }
@@ -5144,8 +5210,10 @@ export class CadView {
     this.emitSelectionInfo(polygonEntity);
 
     if (focus) {
-      // Parselin üzerine odaklan ve Radar Reticle Beacon'ı başlat
-      this.zoomToBounds(minX, maxX, minY, maxY, true);
+      // Parselin üzerine çevresiyle birlikte okunaklı odaklan ve Radar Reticle Beacon'ı başlat
+      const padX = Math.max((maxX - minX) * 0.12, Math.max(0, (16 - (maxX - minX)) / 2));
+      const padY = Math.max((maxY - minY) * 0.12, Math.max(0, (16 - (maxY - minY)) / 2));
+      this.zoomToBounds(minX - padX, maxX + padX, minY - padY, maxY + padY, true);
 
       this.activeBeacon = {
         x: cx,
@@ -5292,11 +5360,12 @@ export class CadView {
   }
 
   removeTkgmParcel(parcelId) {
-    if (!parcelId) return false;
+    if (parcelId == null || parcelId === '') return false;
+    const sid = String(parcelId);
     const beforeCount = this.entities.length;
-    this.entities = this.entities.filter(e => e.tkgmId !== parcelId);
+    this.entities = this.entities.filter(e => e.tkgmId == null || String(e.tkgmId) !== sid);
     if (this.entities.length !== beforeCount) {
-      if (this.selected && this.selected.tkgmId === parcelId) {
+      if (this.selected && this.selected.tkgmId != null && String(this.selected.tkgmId) === sid) {
         this.selected = null;
       }
       this.rebuildSpatialIndex();
@@ -5307,25 +5376,44 @@ export class CadView {
   }
 
   // Haritadaki belirli bir TKGM parseline odaklanma
-  zoomToTkgmParcel(parcelId) {
-    const poly = this.entities.find(e => e.tkgmId === parcelId && e.kind === "Polygon");
+  zoomToTkgmParcel(parcelId, fallbackRecord = null) {
+    const sid = parcelId != null ? String(parcelId) : '';
+    let poly = this.entities.find(e => e.kind === "Polygon" && e.tkgmId != null && String(e.tkgmId) === sid);
+
+    // ID formatı (sayı/metin) veya eski kayıttan dolayı bulunamazsa Ada/Parsel metniyle dene
+    if (!poly && fallbackRecord && fallbackRecord.adaNo != null && fallbackRecord.parselNo != null) {
+      const targetText = `${fallbackRecord.adaNo}/${fallbackRecord.parselNo}`;
+      poly = this.entities.find(e => e.kind === "Polygon" && e.tkgmId && e.text === targetText);
+    }
+
     if (!poly || !poly.points || poly.points.length < 3) return false;
 
+    // TKGM tabakası gizliyse otomatik görünür yap ki odaklanılan parsel ekranda görünsün
+    if (typeof poly.layer === 'number' && this.hidden.has(poly.layer)) {
+      this.hidden.delete(poly.layer);
+    }
+
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    let sumX = 0, sumY = 0;
     for (const p of poly.points) {
       if (p.x < minX) minX = p.x;
       if (p.x > maxX) maxX = p.x;
       if (p.y < minY) minY = p.y;
       if (p.y > maxY) maxY = p.y;
-      sumX += p.x;
-      sumY += p.y;
     }
 
-    const cx = sumX / poly.points.length;
-    const cy = sumY / poly.points.length;
+    // Çok küçük (ör. 3-5m) parsellerde aşırı zoom yerine çevresiyle birlikte okunaklı odaklanma
+    const padX = Math.max((maxX - minX) * 0.12, Math.max(0, (16 - (maxX - minX)) / 2));
+    const padY = Math.max((maxY - minY) * 0.12, Math.max(0, (16 - (maxY - minY)) / 2));
 
-    this.zoomToBounds(minX, maxX, minY, maxY, true);
+    const labelFit = this.computeParcelLabelBox(poly.points);
+    const cx = labelFit ? labelFit.cx : (minX + maxX) / 2.0;
+    const cy = labelFit ? labelFit.cy : (minY + maxY) / 2.0;
+
+    // Parseli seçili olarak vurgula
+    this.selected = poly;
+    this.emitSelectionInfo(poly);
+
+    this.zoomToBounds(minX - padX, maxX + padX, minY - padY, maxY + padY, true);
     this.activeBeacon = {
       x: cx,
       y: cy,

@@ -3157,7 +3157,8 @@ function showParcelResultBox(parcel) {
   if (resProjText) resProjText.textContent = `ITRF96 Dilim ${parcel.cm || 33} (TM${parcel.cm || 33})`;
 
   // Haritadaki Poligon Noktalarını Bulup Tabloya Bas
-  const poly = cad.entities.find(e => e.tkgmId === parcel.id && e.kind === "Polygon");
+  const targetPid = parcel.id != null ? String(parcel.id) : '';
+  const poly = cad.entities.find(e => e.kind === "Polygon" && e.tkgmId != null && String(e.tkgmId) === targetPid);
   if (poly && poly.points && poly.points.length > 0) {
     if (resCornerCount) resCornerCount.textContent = poly.points.length;
     let tableHtml = `
@@ -3190,17 +3191,79 @@ function showParcelResultBox(parcel) {
   panelResultBox.style.display = 'flex';
 }
 
+// Tüm Kayıtlı / Aktif TKGM Parsellerine Tek Elden Kusursuz Odaklanma Motoru
+function syncProjAndSatUiAfterParcel() {
+  const projNames = {
+    'ITRF27': 'ITRF96 / TM27',
+    'ITRF30': 'ITRF96 / TM30',
+    'ITRF33': 'ITRF96 / TM33',
+    'ITRF36': 'ITRF96 / TM36',
+    'ITRF39': 'ITRF96 / TM39',
+    'ITRF42': 'ITRF96 / TM42',
+    'ITRF45': 'ITRF96 / TM45'
+  };
+  if (typeof projLabel !== 'undefined' && projLabel) {
+    projLabel.textContent = projNames[cad.projection] || cad.projection;
+  }
+  if (cad.satelliteEnabled && typeof btnSatellite !== 'undefined' && btnSatellite && typeof satStatusLabel !== 'undefined' && satStatusLabel) {
+    btnSatellite.classList.add('active');
+    satStatusLabel.textContent = "Google Uydu: Açık";
+  }
+}
+
+function focusSavedParcel(p, options = {}) {
+  if (!p) return false;
+  const { switchToLive = false, closeModalFirst = false } = options;
+  if (closeModalFirst && typeof closeModal === 'function') closeModal();
+
+  let targetId = p.id;
+  const findExisting = (id) => {
+    const sid = id != null ? String(id) : '';
+    return cad.entities.find(e => e.kind === "Polygon" && e.tkgmId != null && String(e.tkgmId) === sid);
+  };
+
+  let poly = findExisting(targetId);
+  if (!poly && p.geojsonData) {
+    // Çift animasyon çakışmasını önlemek için focus=false ile ekle, ardından tek temiz odaklanma yap
+    const res = cad.addTkgmParcel(p.geojsonData, false);
+    if (res && res.success) {
+      if (res.id != null) targetId = res.id;
+      renderLayersList();
+      syncProjAndSatUiAfterParcel();
+      poly = findExisting(targetId);
+    }
+  }
+
+  if (switchToLive && typeof switchParcelTab === 'function') {
+    switchParcelTab('live');
+  }
+
+  // Çok dar/mobil ekranlarda panel tüm haritayı kaplıyorsa odaklanınca paneli otomatik kapat
+  if (window.innerWidth <= 820 && parcelPanel && !parcelPanel.classList.contains('hidden')) {
+    toggleParcelPanel(false);
+  }
+
+  const ok = cad.zoomToTkgmParcel(targetId, p);
+  if (!ok) {
+    if (typeof showToast === 'function') {
+      showToast('Bu kaydın harita geometrisi bulunamadı, lütfen parseli yeniden sorgulayın.', 'warning', 3200);
+    }
+    return false;
+  }
+
+  if (typeof showParcelResultBox === 'function') {
+    showParcelResultBox({ ...p, id: targetId });
+  }
+  renderLayersList();
+  hudSelection.textContent = `Parsele odaklanıldı: ${p.ilceAd || ''} ${p.mahalleAd || ''} ${p.adaNo}/${p.parselNo}`.replace(/\s+/g, ' ').trim();
+  return true;
+}
+
 // Sonuç Kartı Buton Eylemleri
 if (btnResZoom) {
   btnResZoom.onclick = () => {
     if (!activeCurrentParcel) return;
-    const exists = cad.entities.some(e => e.tkgmId === activeCurrentParcel.id);
-    if (!exists && activeCurrentParcel.geojsonData) {
-      cad.addTkgmParcel(activeCurrentParcel.geojsonData);
-      renderLayersList();
-    }
-    cad.zoomToTkgmParcel(activeCurrentParcel.id);
-    hudSelection.textContent = `Parsele odaklanıldı: ${activeCurrentParcel.adaNo}/${activeCurrentParcel.parselNo}`;
+    focusSavedParcel(activeCurrentParcel);
   };
 }
 
@@ -3304,15 +3367,8 @@ function renderSavedParcelsInPanel(filterText = '') {
       </div>
     `;
     main.onclick = () => {
-      // Tıklandığında canlı görünüme geç ve sonuç kutusuna yükle
-      switchParcelTab('live');
-      const exists = cad.entities.some(e => e.tkgmId === p.id);
-      if (!exists && p.geojsonData) {
-        cad.addTkgmParcel(p.geojsonData);
-        renderLayersList();
-      }
-      showParcelResultBox(p);
-      cad.zoomToTkgmParcel(p.id);
+      // Tıklandığında canlı görünüme geç, sonuç kutusuna yükle ve haritada görünür alana odaklan
+      focusSavedParcel(p, { switchToLive: true });
     };
 
     const footer = document.createElement('div');
@@ -3332,14 +3388,7 @@ function renderSavedParcelsInPanel(filterText = '') {
     btnZoom.title = 'Haritada Odaklan';
     btnZoom.onclick = (e) => {
       e.stopPropagation();
-      const exists = cad.entities.some(e => e.tkgmId === p.id);
-      if (!exists && p.geojsonData) {
-        cad.addTkgmParcel(p.geojsonData);
-        renderLayersList();
-      }
-      cad.zoomToTkgmParcel(p.id);
-      showParcelResultBox(p);
-      hudSelection.textContent = `Parsele odaklanıldı: ${p.adaNo}/${p.parselNo}`;
+      focusSavedParcel(p);
     };
 
     // DXF İndir
@@ -3578,16 +3627,9 @@ function openSavedParcelsModal() {
     btnZoom.className = 'sp-btn';
     btnZoom.innerHTML = '<svg class="cad-ico sm"><use href="#ico-target"/></svg><span>Odaklan</span>';
     btnZoom.title = 'Haritada bu parsele odaklan ve radar reticle göster';
-    btnZoom.onclick = () => {
-      closeModal();
-      // Haritada yoksa önce yükle
-      const exists = cad.entities.some(e => e.tkgmId === p.id);
-      if (!exists && p.geojsonData) {
-        cad.addTkgmParcel(p.geojsonData);
-        renderLayersList();
-      }
-      cad.zoomToTkgmParcel(p.id);
-      hudSelection.textContent = `Parsele odaklanıldı: ${p.ilceAd} ${p.mahalleAd} ${p.adaNo}/${p.parselNo}`;
+    btnZoom.onclick = (e) => {
+      if (e) e.stopPropagation();
+      focusSavedParcel(p, { closeModalFirst: true });
     };
 
     // DXF İndir
