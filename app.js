@@ -847,8 +847,12 @@ modal.onclick = (e) => {
   if (e.target === modal) closeModal();
 };
 
-// EsoCAD Klasik Masaüstü Menü Çubuğu Sistemi (Desktop Menubar System)
+// EsoCAD Klasik Masaüstü Menü Çubuğu Sistemi + Priority+ Dinamik Taşma (⋯)
+const appMenubar = document.getElementById('appMenubar');
 const menubarNav = document.getElementById('menubarNav');
+const menubarMoreItem = document.getElementById('menubarMoreItem');
+const btnMenubarMore = document.getElementById('btnMenubarMore');
+const menuMenubarMore = document.getElementById('menu-menubar-more');
 let activeMenuId = null;
 
 function closeAllMenus() {
@@ -861,16 +865,52 @@ function openMenu(menuId, btn) {
   closeAllMenus();
   const dropdown = document.getElementById(menuId);
   if (!dropdown) return;
+
+  const parentItem = dropdown.closest('.menubar-item');
+  const isOverflowed = !!(parentItem && parentItem.classList.contains('menubar-overflowed'));
+  const anchorBtn = isOverflowed ? (btnMenubarMore || btn) : btn;
+
   dropdown.style.left = '';
   dropdown.style.right = '';
+  dropdown.style.top = '';
+
+  if (isOverflowed) {
+    // Taşmış menüler position:fixed (top:36px, left:0) kapsayıcısı içinden ⋯ butonunun altına hizalanır
+    const anchorRect = anchorBtn ? anchorBtn.getBoundingClientRect() : null;
+    dropdown.style.top = '0px';
+    dropdown.style.left = (anchorRect ? Math.round(anchorRect.left) : 6) + 'px';
+    dropdown.style.right = 'auto';
+  }
+
   dropdown.classList.add('show');
-  btn.classList.add('open');
+  if (anchorBtn) anchorBtn.classList.add('open');
   activeMenuId = menuId;
-  // Sağ kenardan taşmayı önle
+
+  // Hem sağ hem sol ekran kenarından taşmayı önle (her ekran oranı ve zoom seviyesinde tam görünürlük)
   const rect = dropdown.getBoundingClientRect();
-  if (rect.right > window.innerWidth - 8) {
-    dropdown.style.left = 'auto';
-    dropdown.style.right = '0';
+  const vw = window.innerWidth;
+  const margin = 6;
+
+  if (isOverflowed) {
+    let targetLeft = rect.left;
+    if (rect.right > vw - margin) {
+      targetLeft = Math.max(margin, vw - margin - rect.width);
+    }
+    if (targetLeft < margin) {
+      targetLeft = margin;
+    }
+    dropdown.style.left = Math.round(targetLeft) + 'px';
+    dropdown.style.right = 'auto';
+  } else {
+    const parentRect = parentItem ? parentItem.getBoundingClientRect() : { left: 0 };
+    if (rect.right > vw - margin) {
+      const desiredLeft = Math.max(margin, vw - margin - rect.width);
+      dropdown.style.left = Math.round(desiredLeft - parentRect.left) + 'px';
+      dropdown.style.right = 'auto';
+    } else if (rect.left < margin) {
+      dropdown.style.left = Math.round(margin - parentRect.left) + 'px';
+      dropdown.style.right = 'auto';
+    }
   }
 }
 
@@ -906,6 +946,120 @@ window.addEventListener('click', (e) => {
     closeAllMenus();
   }
 });
+
+// Priority+ Dinamik Taşma Motoru: Küçük ekranlarda veya Windows %125-%150 ölçeklendirmede
+// menülerin sağ butonlarla çakışmasını fiziksel olarak imkânsız kılar; sığmayanları ⋯ altına toplar.
+(function initMenubarResponsiveOverflow() {
+  if (!appMenubar || !menubarNav || !menubarMoreItem || !menuMenubarMore) return;
+
+  const brandEl = appMenubar.querySelector('.menubar-brand');
+  const rightEl = appMenubar.querySelector('.menubar-right');
+  const regularItems = Array.from(menubarNav.children).filter(
+    el => el.classList.contains('menubar-item') && el.id !== 'menubarMoreItem'
+  );
+  if (!regularItems.length) return;
+
+  let lastOverflowKey = '';
+  let rafPending = false;
+
+  function layoutMenubarOverflow() {
+    rafPending = false;
+
+    // 1) Ölçüm için geçici olarak tüm menüleri görünür yap, ⋯ butonunu gizle
+    regularItems.forEach(item => item.classList.remove('menubar-overflowed'));
+    menubarMoreItem.style.display = 'none';
+
+    const headerW = appMenubar.clientWidth;
+    if (headerW <= 0) return;
+
+    const brandW = brandEl ? Math.ceil(brandEl.getBoundingClientRect().width) : 0;
+    const rightW = rightEl ? Math.ceil(rightEl.getBoundingClientRect().width) : 0;
+    // Header sol/sağ padding + flex gap + güvenli boşluk tamponu
+    const availW = Math.max(46, headerW - brandW - rightW - 28);
+
+    const widths = regularItems.map(item => Math.ceil(item.getBoundingClientRect().width) + 2);
+    const totalW = widths.reduce((sum, w) => sum + w, 0);
+
+    const overflowedItems = [];
+    if (totalW > availW) {
+      const moreBtnReserve = 46; // ⋯▾ buton genişliği + tampon
+      const budget = Math.max(0, availW - moreBtnReserve);
+      let used = 0;
+      let spilling = false;
+      for (let i = 0; i < regularItems.length; i++) {
+        if (!spilling && used + widths[i] <= budget) {
+          used += widths[i];
+        } else {
+          spilling = true;
+          regularItems[i].classList.add('menubar-overflowed');
+          overflowedItems.push(regularItems[i]);
+        }
+      }
+      menubarMoreItem.style.display = '';
+    }
+
+    const overflowKey = overflowedItems
+      .map(it => it.querySelector('.menubar-btn')?.dataset.menu || '')
+      .join('|');
+
+    if (overflowKey !== lastOverflowKey) {
+      lastOverflowKey = overflowKey;
+      menuMenubarMore.innerHTML = '';
+
+      if (overflowedItems.length > 0) {
+        const hiddenNames = [];
+        overflowedItems.forEach(item => {
+          const origBtn = item.querySelector('.menubar-btn');
+          if (!origBtn) return;
+          const menuId = origBtn.dataset.menu;
+          const labelSpan = origBtn.querySelector('span:not(.menu-caret)');
+          const labelText = labelSpan ? labelSpan.textContent.trim() : origBtn.textContent.replace('▾', '').trim();
+          const useEl = origBtn.querySelector('svg use');
+          const iconHref = useEl ? (useEl.getAttribute('href') || useEl.getAttribute('xlink:href')) : '';
+          hiddenNames.push(labelText);
+
+          const row = document.createElement('div');
+          row.className = 'menubar-more-row';
+          row.dataset.targetMenu = menuId;
+          row.innerHTML = `
+            <span class="menu-label">
+              ${iconHref ? `<svg class="cad-ico menu-ico"><use href="${iconHref}"/></svg>` : ''}
+              <span>${labelText}</span>
+            </span>
+            <span class="menubar-more-chevron">›</span>
+          `;
+          row.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openMenu(menuId, btnMenubarMore);
+          });
+          menuMenubarMore.appendChild(row);
+        });
+        if (btnMenubarMore) {
+          btnMenubarMore.title = `Diğer Menüler: ${hiddenNames.join(', ')}`;
+        }
+      } else {
+        if (activeMenuId === 'menu-menubar-more') closeAllMenus();
+      }
+    }
+  }
+
+  function scheduleMenubarLayout() {
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(layoutMenubarOverflow);
+  }
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(scheduleMenubarLayout);
+    ro.observe(appMenubar);
+    if (rightEl) ro.observe(rightEl);
+  }
+  window.addEventListener('resize', scheduleMenubarLayout);
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(scheduleMenubarLayout).catch(() => {});
+  }
+  layoutMenubarOverflow();
+})();
 
 // Sağ Menubar Hızlı Erişim Butonları
 const qBtnTkgm = document.getElementById('qBtnTkgm');

@@ -4088,16 +4088,18 @@ body {
 
 
 /* ============================================================================
-   ÜST MENÜ TEK SATIR SIĞDIRMA & RESPONSIVE KORUMA (TÜM EKRAN GENİŞLİKLERİ)
+   ÜST & ALT MENÜ TEK SATIR SIĞDIRMA, TAŞMA (⋯) & TAM RESPONSIVE KORUMA
    ============================================================================ */
 .app-menubar {
   padding: 0 8px;
   gap: 6px;
+  overflow: visible;
 }
 
 .menubar-brand {
   gap: 5px;
   padding-right: 6px;
+  margin-right: 2px;
   flex-shrink: 0;
 }
 
@@ -4106,65 +4108,240 @@ body {
   align-items: center;
   gap: 1px;
   flex-wrap: nowrap;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
+.menubar-item {
+  flex-shrink: 0;
+}
+
+.menubar-item.menubar-overflowed {
+  position: fixed !important;
+  top: 36px;
+  left: 0;
+  height: 0 !important;
+  pointer-events: none;
+}
+
+.menubar-item.menubar-overflowed > .menubar-btn {
+  display: none !important;
+}
+
+.menubar-item.menubar-overflowed > .menubar-dropdown.show {
+  pointer-events: auto;
+}
+
+.menubar-more-btn {
+  font-weight: 800;
+  letter-spacing: 1px;
+  padding: 0 7px !important;
+  background: var(--accent-50);
+  border-color: var(--accent-200);
+  color: var(--accent-700);
+}
+
+.menubar-more-dropdown {
+  min-width: 190px;
+}
+
+.menubar-more-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1e293b;
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.menubar-more-row:hover {
+  background: var(--accent-50);
+  color: var(--accent-700);
+}
+
+.menubar-more-row .menu-ico {
+  width: 14px;
+  height: 14px;
+}
+
+.menubar-more-chevron {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
 .menubar-btn {
-  padding: 0 7px;
+  padding: 0 6.5px;
   font-size: 11.5px;
   gap: 4px;
   white-space: nowrap;
 }
 
 .menubar-right {
+  margin-left: auto;
   gap: 4px;
   flex-shrink: 0;
+  min-width: 0;
 }
 
 .quick-nav-btn {
-  padding: 0 7.5px;
+  padding: 0 7px;
   font-size: 11px;
   gap: 4px;
   white-space: nowrap;
 }
 
 .menubar-fileinfo {
-  max-width: 150px;
+  max-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-@media (max-width: 1420px) {
+.menubar-dropdown,
+.bottombar-dropup {
+  max-width: calc(100vw - 12px);
+  max-height: calc(100vh - 56px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  box-sizing: border-box;
+}
+
+.imar-dropdown-panel {
+  min-width: min(344px, calc(100vw - 14px));
+  max-width: min(368px, calc(100vw - 14px));
+}
+
+/* Alt Çubuk: Sıfır Çakışma Düzeni */
+.app-bottombar {
+  gap: 6px;
+  padding: 0 8px;
+  overflow: visible;
+}
+
+.bottombar-left,
+.bottombar-right {
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.bottombar-center {
+  flex: 1 1 80px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 1520px altı: Dosya adını gizle, menülere nefes alanı aç */
+@media (max-width: 1520px) {
   .menubar-fileinfo {
+    display: none;
+  }
+}
+
+/* 1360px altı (1366x768 & %125 ölçekli laptoplar): Üst ikonları gizle, alt hızlı butonları sıkıştır */
+@media (max-width: 1360px) {
+  .menubar-ico {
     display: none;
   }
   .menubar-btn {
     padding: 0 6px;
     font-size: 11.5px;
   }
-}
-
-@media (max-width: 1220px) {
-  .menubar-ico {
-    display: none;
-  }
-  .menubar-btn {
-    padding: 0 5.5px;
-    font-size: 11px;
-  }
   .quick-nav-btn {
     padding: 0 6px;
     font-size: 10.5px;
   }
+  .bottom-quick-btn > span {
+    display: none;
+  }
+  .bottom-quick-btn {
+    padding: 0 6px;
+  }
+  .bottom-toggle-btn {
+    padding: 0 6px;
+    font-size: 10px;
+  }
 }
 
-@media (max-width: 1020px) {
+/* 1180px altı (1280px veya %125-%150 Windows ölçeği): Sağ hızlı butonlar ikon-only + alt bar sade */
+@media (max-width: 1180px) {
   .quick-nav-btn > span:not(.nav-count-pill) {
     display: none;
   }
+  .quick-nav-btn {
+    padding: 0 6px;
+  }
+  .bottombar-center {
+    display: none;
+  }
+  #bBtnTexts,
+  #bBtnPointNames,
+  #bBtnBalastro {
+    display: none;
+  }
+}
+
+/* 920px altı (Küçük laptop / tablet / bölünmüş pencere) */
+@media (max-width: 920px) {
   .menubar-brand .brand-title {
     display: none;
+  }
+  .menubar-brand {
+    padding-right: 4px;
+  }
+  #bBtnLineWidth,
+  #bBtnMinimap,
+  .bottom-quick-group {
+    display: none;
+  }
+  .coord-display {
+    font-size: 10.5px;
+    padding: 0 6px;
+  }
+}
+
+/* 640px altı (Mobil / çok dar pencere) */
+@media (max-width: 640px) {
+  #qBtnFitScreen,
+  #qBtnLayers,
+  #qBtnPoints,
+  #btnFullScreen,
+  .zoom-badge,
+  #bBtnSnap {
+    display: none;
+  }
+  .app-menubar {
+    padding: 0 5px;
+    gap: 3px;
+  }
+  .menubar-btn {
+    padding: 0 5px;
+    font-size: 11px;
+  }
+  .layer-panel,
+  .parcel-panel,
+  .point-list-panel {
+    width: calc(100vw - 14px) !important;
+    max-width: calc(100vw - 14px) !important;
+  }
+  .a4-modal-card {
+    width: calc(100vw - 12px) !important;
+    height: calc(100vh - 76px) !important;
+  }
+  .a4-modal-body {
+    flex-direction: column;
+  }
+  .a4-controls-panel {
+    width: 100%;
+    max-height: 44%;
+    border-left: none;
+    border-top: 1px solid #e2e8f0;
   }
 }
 
@@ -4173,8 +4350,8 @@ body {
    YENİLENMİŞ KOMPAKT & KULLANIŞLI ÇOKLU İMAR MENÜSÜ (KARTLAR + PİLL + ARAMA)
    ============================================================================ */
 .imar-dropdown-panel {
-  min-width: 344px;
-  max-width: 368px;
+  min-width: min(344px, calc(100vw - 14px));
+  max-width: min(368px, calc(100vw - 14px));
   padding: 8px;
 }
 
