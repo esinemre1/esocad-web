@@ -4736,8 +4736,9 @@ body {
    ============================================================================ */
 .author-corner-badge {
   position: absolute;
-  left: 14px;
-  bottom: 12px;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
   z-index: 35;
   display: inline-flex;
   align-items: center;
